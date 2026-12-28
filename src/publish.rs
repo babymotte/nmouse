@@ -11,6 +11,7 @@ use crate::{
     model::{Model, Receiver, Sender, SharedModel, store::Entry},
 };
 use nmos_rs::{
+    bcp_002_01::v1_0::{GroupHint, GroupId, GroupScope},
     common::{Rational, TaiTimestamp},
     is_04::v1_3::Clock,
 };
@@ -119,11 +120,23 @@ view! {
 }
 
 view! {
+    /// What a sender or receiver belongs to according to its manufacturer.
+    pub struct GroupView {
+        /// The same for all members, which can belong to several devices of a node.
+        pub id: String,
+        pub name: String,
+        /// Tells the senders and the receivers of a group apart.
+        pub role: String,
+    }
+}
+
+view! {
     pub struct SenderView {
         pub id: Uuid,
         pub device_id: Uuid,
         pub label: String,
         pub description: String,
+        pub group: Option<GroupView>,
         pub api_version: String,
         pub fault: Option<String>,
         pub transport: String,
@@ -149,6 +162,7 @@ view! {
         pub device_id: Uuid,
         pub label: String,
         pub description: String,
+        pub group: Option<GroupView>,
         pub api_version: String,
         pub fault: Option<String>,
         pub transport: String,
@@ -223,6 +237,25 @@ fn sender_summary(properties: &Properties) -> String {
     parts.join(", ")
 }
 
+fn group_view(model: &Model, hint: Option<&GroupHint>, device: Uuid) -> Option<GroupView> {
+    let hint = hint?;
+    let node = match (hint.scope(), model.devices.get(&device)) {
+        (_, Some(device)) => device.data.node_id,
+        (GroupScope::Device, None) => Uuid::nil(),
+        // not known yet
+        (GroupScope::Node, None) => return None,
+    };
+    let id = match hint.group_id(device, node) {
+        GroupId::Device { device_id, name } => format!("{device_id}/{name}"),
+        GroupId::Node { node_id, name } => format!("{node_id}/{name}"),
+    };
+    Some(GroupView {
+        id,
+        name: hint.group().to_owned(),
+        role: hint.role().to_owned(),
+    })
+}
+
 fn legs(state: Option<&EndpointState>) -> Vec<LegView> {
     state
         .iter()
@@ -267,6 +300,7 @@ fn sender_view(model: &Model, entry: &Entry<Sender>, properties: &Properties) ->
         device_id: sender.device_id,
         label: sender.core.label.clone(),
         description: sender.core.description.clone(),
+        group: group_view(model, sender.group.as_ref(), sender.device_id),
         api_version: entry.api_version.to_string(),
         fault: entry.fault.clone(),
         transport: short_transport(sender.transport.as_str()),
@@ -310,6 +344,7 @@ fn receiver_view(
         device_id: receiver.device_id,
         label: receiver.core.label.clone(),
         description: receiver.core.description.clone(),
+        group: group_view(model, receiver.group.as_ref(), receiver.device_id),
         api_version: entry.api_version.to_string(),
         fault: entry.fault.clone(),
         transport: short_transport(receiver.transport.as_str()),

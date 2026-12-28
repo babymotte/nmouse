@@ -2,11 +2,23 @@
 //! because the resource was registered with an API version that doesn't define them.
 
 use nmos_rs::{
-    common::{Extensions, Rational, TaiTimestamp, Transport},
+    bcp_002_01::v1_0::{GroupHint, natural_group},
+    common::{Extensions, Rational, Tags, TaiTimestamp, Transport},
     is_04::v1_3::{Clock, Format, MediaType},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use tracing::debug;
 use uuid::Uuid;
+
+/// The natural group from the tags of a sender or receiver (BCP-002-01).
+fn group<'de, D: Deserializer<'de>>(tags: D) -> Result<Option<GroupHint>, D::Error> {
+    Ok(
+        natural_group(&Tags::deserialize(tags)?).unwrap_or_else(|e| {
+            debug!("Ignoring a natural group: {e}");
+            None
+        }),
+    )
+}
 
 /// The attributes all resources have.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -90,6 +102,8 @@ pub struct Sender {
     pub core: Core,
     pub device_id: Uuid,
     pub flow_id: Option<Uuid>,
+    #[serde(default, rename = "tags", deserialize_with = "group")]
+    pub group: Option<GroupHint>,
     pub transport: Transport,
     pub manifest_href: Option<String>,
     #[serde(default)]
@@ -108,6 +122,8 @@ pub struct Receiver {
     #[serde(flatten)]
     pub core: Core,
     pub device_id: Uuid,
+    #[serde(default, rename = "tags", deserialize_with = "group")]
+    pub group: Option<GroupHint>,
     pub transport: Transport,
     pub format: Format,
     #[serde(default)]

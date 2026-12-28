@@ -16,7 +16,7 @@ jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 mdns-sd = "0.23"
 miette = { version = "7", features = ["fancy"] }
 mime_guess = "2"
-nmos-rs = { version = "0.1.3", features = ["constraint-check"] }
+nmos-rs = { version = "0.1.12", features = ["bcp-002-01", "constraint-check"] }
 rand = { version = "0.10", features = ["thread_rng"] }
 reqwest = { version = "0.13", features = ["json"] }
 rust-embed = "8"

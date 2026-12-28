@@ -357,18 +357,34 @@ impl FakeDevice {
         }));
     }
 
+    /// Adds a sender or receiver like the one the device already has, with a group hint.
+    pub fn add(&self, kind: &str, label: &str, group: &str) -> Uuid {
+        let template = if kind == "senders" {
+            self.sender
+        } else {
+            self.receiver
+        };
+        let id = Uuid::new_v4();
+        {
+            let mut active = self.state.active.lock().unwrap();
+            let state = active[&template.to_string()].clone();
+            active.insert(id.to_string(), state);
+        }
+        let mut resource = self.state.registry.get(kind, template);
+        resource["id"] = json!(id);
+        resource["label"] = json!(label);
+        resource["tags"] = json!({ "urn:x-nmos:tag:grouphint/v1.0": [group] });
+        self.state.registry.put(kind, resource);
+        id
+    }
+
     /// Changes what a sender or receiver does like another controller would.
     pub fn activate(&self, id: Uuid, change: Value) {
-        apply(
-            &self.state,
-            if id == self.sender {
-                "senders"
-            } else {
-                "receivers"
-            },
-            &id.to_string(),
-            &change,
-        );
+        let is_sender = self.state.active.lock().unwrap()[&id.to_string()]
+            .get("receiver_id")
+            .is_some();
+        let kind = if is_sender { "senders" } else { "receivers" };
+        apply(&self.state, kind, &id.to_string(), &change);
     }
 
     /// Loses the receiver's connection without telling anyone.

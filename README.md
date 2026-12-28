@@ -4,6 +4,9 @@ A routing controller for [NMOS](https://specs.amwa.tv/nmos/) devices with a web 
 senders and receivers in an NMOS registry as a matrix and connects them with a click. Changes made
 elsewhere, for example by other controllers, show up without reloading the page.
 
+Senders and receivers are grouped by device, and within it by the natural groups their manufacturer
+defined (BCP-002-01).
+
 nmouse needs an NMOS registry (IS-04 Query API). Devices are controlled via IS-05.
 
 > **There is no login.** Everyone who can reach the web UI can change connections.

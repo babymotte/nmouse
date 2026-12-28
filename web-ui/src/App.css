@@ -262,6 +262,20 @@ header nav a.active {
   font-weight: 600;
 }
 
+.heading.group {
+  padding: 0;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+}
+
+.row-headings .heading.grouped {
+  padding-left: 2.7rem;
+}
+
+.row-headings .heading.group button {
+  padding-left: 1.4rem;
+}
+
 .heading.hover {
   background: var(--bg-hover);
 }

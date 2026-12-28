@@ -1,6 +1,6 @@
 /*
- * The routing matrix: receivers are rows, senders are columns, both grouped by device. Only what is
- * visible is rendered, so its size doesn't matter much.
+ * The routing matrix: receivers are rows, senders are columns, both grouped by device and by the
+ * natural groups within it. Only what is visible is rendered, so its size doesn't matter much.
  */
 import {
   createMemo,
@@ -11,7 +11,7 @@ import {
   Show,
 } from "solid-js";
 import { connect, disconnect } from "./actions";
-import { byName, fullName, nameOf, state } from "./state";
+import { byGroup, byName, fullName, nameOf, state } from "./state";
 import type { ReceiverView } from "./types/ReceiverView";
 import type { RouteView } from "./types/RouteView";
 import type { SenderView } from "./types/SenderView";
@@ -23,12 +23,26 @@ const OVERSCAN = 4;
 type Endpoint = SenderView | ReceiverView;
 
 /**
- * A row or column is identified by a string, which makes for stable elements: `device/<id>` for the
- * heading of a device and `<id>` for a sender or receiver.
+ * A row or column is identified by a string, which makes for stable elements: the ID of a sender or
+ * receiver, or `device/…` or `group/…` for a heading.
  */
-const DEVICE = "device/";
-const deviceOf = (key: string) =>
-  key.startsWith(DEVICE) ? key.slice(DEVICE.length) : null;
+const isHeading = (key: string) => key.includes("/");
+
+type Heading = {
+  /** What is collapsed: a device, or a group, which may have members in several devices. */
+  id: string;
+  name: string;
+  isGroup: boolean;
+  /** The senders or receivers below. */
+  members: string[];
+};
+
+type Lines = {
+  keys: string[];
+  headings: Map<string, Heading>;
+  /** The senders or receivers below the heading of a group. */
+  grouped: Set<string>;
+};
 
 const [collapsedRows, setCollapsedRows] = createSignal(new Set<string>());
 const [collapsedColumns, setCollapsedColumns] = createSignal(new Set<string>());
@@ -44,22 +58,28 @@ const toggled = (all: Set<string>, id: string) => {
   return next;
 };
 
-/** The rows or columns, and the senders or receivers of each device among them. */
+/**
+ * Whether the groups of a device tell its senders or receivers apart. They don't if there is only
+ * one that all of them belong to.
+ */
+const hasGroups = (endpoints: Endpoint[]) =>
+  endpoints.some((it) => it.group?.id !== endpoints[0].group?.id);
+
 function lines(
   endpoints: Endpoint[],
   filter: string,
   collapsed: Set<string>,
-): { keys: string[]; members: Map<string, string[]> } {
+): Lines {
   const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
+  const isShown = (it: Endpoint) => {
+    const name = `${fullName(it)} ${groupName(it)}`.toLowerCase();
+    return (
+      (!format() || !it.format || it.format === format()) &&
+      words.every((word) => name.includes(word))
+    );
+  };
   const devices = new Map<string, Endpoint[]>();
   for (const endpoint of endpoints) {
-    const name = fullName(endpoint).toLowerCase();
-    if (
-      (format() && endpoint.format && endpoint.format !== format()) ||
-      !words.every((word) => name.includes(word))
-    ) {
-      continue;
-    }
     const members = devices.get(endpoint.deviceId);
     if (members) {
       members.push(endpoint);
@@ -74,22 +94,57 @@ function lines(
     ),
   );
   const keys: string[] = [];
-  const members = new Map<string, string[]>();
-  for (const [device, endpoints] of sorted) {
-    const ids = endpoints.sort(byName).map((it) => it.id);
-    members.set(device, ids);
-    keys.push(DEVICE + device);
-    if (!collapsed.has(device)) {
-      keys.push(...ids);
+  const headings: Lines["headings"] = new Map();
+  const inGroup: Lines["grouped"] = new Set();
+  const add = (key: string, heading: Omit<Heading, "members">) => {
+    const added = { ...heading, members: [] as string[] };
+    keys.push(key);
+    headings.set(key, added);
+    return added;
+  };
+  for (const [device, all] of sorted) {
+    const shown = all.filter(isShown).sort(byGroup);
+    if (shown.length === 0) {
+      continue;
+    }
+    const heading = add(`device/${device}`, {
+      id: device,
+      name: deviceName(device),
+      isGroup: false,
+    });
+    heading.members.push(...shown.map((it) => it.id));
+    if (collapsed.has(device)) {
+      continue;
+    }
+    const grouped = hasGroups(all);
+    let current: Heading | null = null;
+    for (const { id, group } of shown) {
+      if (grouped && group) {
+        if (current?.id !== group.id) {
+          current = add(`group/${device}/${group.id}`, {
+            id: group.id,
+            name: group.name,
+            isGroup: true,
+          });
+        }
+        current.members.push(id);
+        inGroup.add(id);
+      }
+      if (!current || !collapsed.has(current.id)) {
+        keys.push(id);
+      }
     }
   }
-  return { keys, members };
+  return { keys, headings, grouped: inGroup };
 }
 
 const deviceName = (id: string) => {
   const device = state.devices[id];
   return device ? nameOf(device) : id.slice(0, 8);
 };
+
+const groupName = (it: Endpoint) =>
+  it.group ? `${it.group.name}: ${it.group.role}` : "";
 
 /** The sender that a crosspoint of a route belongs to. */
 const shownSender = (route: RouteView) =>
@@ -209,22 +264,15 @@ export default function Routing() {
     column: string;
   } | null>(null);
 
-  /** The routes between two lines of which at least one is a device. */
+  /** The number of routes between two lines of which at least one is a heading. */
   const routesBetween = (row: string, column: string) => {
-    const device = deviceOf(row);
-    const receivers = device ? (rows().members.get(device) ?? []) : [row];
-    const sendingDevice = deviceOf(column);
-    return receivers
-      .map((id) => state.routes[id])
-      .filter((route) => {
-        const sender = route && shownSender(route);
-        return (
-          sender &&
-          (sendingDevice
-            ? state.senders[sender]?.deviceId === sendingDevice
-            : sender === column)
-        );
-      });
+    const receivers = rows().headings.get(row)?.members ?? [row];
+    const senders = new Set(columns().headings.get(column)?.members ?? [column]);
+    return receivers.filter((id) => {
+      const route = state.routes[id];
+      const sender = route && shownSender(route);
+      return !!sender && senders.has(sender);
+    }).length;
   };
 
   const info = () => {
@@ -245,10 +293,19 @@ export default function Routing() {
     ),
   ]);
 
-  const headingToggle = (kind: "row" | "column", device: string) =>
-    (kind === "row" ? setCollapsedRows : setCollapsedColumns)((all) =>
-      toggled(all, device),
-    );
+  const HeadingButton = (props: {
+    heading: Heading;
+    collapsed: Set<string>;
+    setCollapsed: (change: (all: Set<string>) => Set<string>) => void;
+  }) => (
+    <button
+      aria-expanded={!props.collapsed.has(props.heading.id)}
+      onClick={() => props.setCollapsed((all) => toggled(all, props.heading.id))}
+    >
+      <span class="chevron" />
+      <span class="name">{props.heading.name}</span>
+    </button>
+  );
 
   const EndpointHeading = (props: { it: Endpoint | undefined }) => (
     <Show when={props.it}>
@@ -271,6 +328,7 @@ export default function Routing() {
     it &&
     [
       fullName(it),
+      groupName(it),
       it.summary,
       it.active === false ? "Inactive" : null,
       warningOf(it),
@@ -339,30 +397,29 @@ export default function Routing() {
         <div class="column-headings">
           <For each={visibleColumns()}>
             {(key) => {
-              const device = deviceOf(key);
+              const heading = () => columns().headings.get(key);
               const sender = () => state.senders[key];
               return (
                 <div
                   class="heading"
                   classList={{
-                    device: !!device,
+                    device: heading()?.isGroup === false,
+                    group: heading()?.isGroup,
                     hover: hover()?.column === key,
                   }}
                   style={{ left: left(key) }}
-                  title={device ? deviceName(device) : tooltip(sender())}
+                  title={heading()?.name ?? tooltip(sender())}
                 >
                   <Show
-                    when={device}
+                    when={heading()}
                     fallback={<EndpointHeading it={sender()} />}
                   >
-                    {(id) => (
-                      <button
-                        aria-expanded={!collapsedColumns().has(id())}
-                        onClick={() => headingToggle("column", id())}
-                      >
-                        <span class="chevron" />
-                        <span class="name">{deviceName(id())}</span>
-                      </button>
+                    {(it) => (
+                      <HeadingButton
+                        heading={it()}
+                        collapsed={collapsedColumns()}
+                        setCollapsed={setCollapsedColumns}
+                      />
                     )}
                   </Show>
                 </div>
@@ -373,17 +430,22 @@ export default function Routing() {
         <div class="row-headings">
           <For each={visibleRows()}>
             {(key) => {
-              const device = deviceOf(key);
+              const heading = () => rows().headings.get(key);
               const receiver = () => state.receivers[key];
               return (
                 <div
                   class="heading"
-                  classList={{ device: !!device, hover: hover()?.row === key }}
+                  classList={{
+                    device: heading()?.isGroup === false,
+                    group: heading()?.isGroup,
+                    grouped: rows().grouped.has(key),
+                    hover: hover()?.row === key,
+                  }}
                   style={{ top: top(key) }}
-                  title={device ? deviceName(device) : tooltip(receiver())}
+                  title={heading()?.name ?? tooltip(receiver())}
                 >
                   <Show
-                    when={device}
+                    when={heading()}
                     fallback={
                       <>
                         <EndpointHeading it={receiver()} />
@@ -398,14 +460,12 @@ export default function Routing() {
                       </>
                     }
                   >
-                    {(id) => (
-                      <button
-                        aria-expanded={!collapsedRows().has(id())}
-                        onClick={() => headingToggle("row", id())}
-                      >
-                        <span class="chevron" />
-                        <span class="name">{deviceName(id())}</span>
-                      </button>
+                    {(it) => (
+                      <HeadingButton
+                        heading={it()}
+                        collapsed={collapsedRows()}
+                        setCollapsed={setCollapsedRows}
+                      />
                     )}
                   </Show>
                 </div>
@@ -430,14 +490,16 @@ export default function Routing() {
                 {(column) => {
                   const position = () => ({ top: top(row), left: left(column) });
                   const enter = () => setHover({ row, column });
-                  if (deviceOf(row) || deviceOf(column)) {
-                    // with everything expanded, the crosspoints are what to look at
-                    const count = createMemo(() => {
-                      const hidden =
-                        collapsedRows().has(deviceOf(row) ?? "") ||
-                        collapsedColumns().has(deviceOf(column) ?? "");
-                      return hidden ? routesBetween(row, column).length : 0;
-                    });
+                  if (isHeading(row) || isHeading(column)) {
+                    // only what is collapsed; otherwise the lines below have the crosspoints
+                    const isExpanded = (all: Lines, key: string, ids: Set<string>) =>
+                      isHeading(key) && !ids.has(all.headings.get(key)?.id ?? "");
+                    const count = createMemo(() =>
+                      isExpanded(rows(), row, collapsedRows()) ||
+                      isExpanded(columns(), column, collapsedColumns())
+                        ? 0
+                        : routesBetween(row, column),
+                    );
                     return (
                       <div
                         class="cell group"

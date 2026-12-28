@@ -146,6 +146,22 @@ export function byName(
   return collator.compare(nameOf(a), nameOf(b)) || a.id.localeCompare(b.id);
 }
 
+/** Senders or receivers of a device: those without a group first, then by group and role. */
+export function byGroup(
+  a: SenderView | ReceiverView,
+  b: SenderView | ReceiverView,
+) {
+  if (a.group && b.group) {
+    return (
+      collator.compare(a.group.name, b.group.name) ||
+      a.group.id.localeCompare(b.group.id) ||
+      collator.compare(a.group.role, b.group.role) ||
+      byName(a, b)
+    );
+  }
+  return Number(!!a.group) - Number(!!b.group) || byName(a, b);
+}
+
 /** The name of a sender or receiver including that of its device. */
 export function fullName(it: {
   id: string;

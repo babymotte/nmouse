@@ -259,6 +259,43 @@ async fn a_new_route_is_not_stale_until_its_address_is_known() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn natural_groups_are_shown() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let first = FakeDevice::start(&registry, "first").await;
+    let second = FakeDevice::start(&registry, "second").await;
+    // both belong to the same node
+    let mut device = registry.get("devices", second.device);
+    device["node_id"] = registry.get("devices", first.device)["node_id"].clone();
+    registry.put("devices", device);
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&first).await;
+    nmouse.wait_for_device(&second).await;
+    let group = async |device: &FakeDevice, kind: &str, hint: &str| {
+        let id = device.add(kind, "x", hint);
+        let view = nmouse
+            .wait_for(&format!("state/{kind}/{id}"), |v| v.is_some())
+            .await;
+        view.unwrap()["group"].clone()
+    };
+
+    let video = group(&first, "senders", "Camera:Video").await;
+    assert_eq!(video["name"], "Camera");
+    assert_eq!(video["role"], "Video");
+    let audio = group(&first, "receivers", "Camera:Audio 1:device").await;
+    assert_eq!(audio["id"], video["id"]);
+    let other = group(&second, "senders", "Camera:Video").await;
+    assert_ne!(other["id"], video["id"]);
+
+    let left = group(&first, "senders", "Wall:Left:node").await;
+    let right = group(&second, "senders", "Wall:Right:node").await;
+    assert_eq!(left["id"], right["id"]);
+
+    for none in ["", "no role", "a:b:system"] {
+        assert_eq!(group(&first, "senders", none).await, Value::Null, "{none}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn inactive_senders_are_handled_according_to_the_policy() {
     let (registry, _task) = FakeRegistry::start().await;
     let device = FakeDevice::start(&registry, "device").await;

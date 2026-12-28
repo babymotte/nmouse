@@ -31,6 +31,18 @@ async fn main() {
             json!({ "master_enable": true, "sender_id": null }),
         );
     }
+    if let Some(device) = devices.last() {
+        for camera in ["Camera 1", "Camera 2"] {
+            for (role, label) in [
+                ("Video", "Picture"),
+                ("Audio 1", "Sound"),
+                ("Audio 2", "Atmo"),
+            ] {
+                device.add("senders", label, &format!("{camera}:{role}"));
+                device.add("receivers", label, &format!("{camera}:{role}"));
+            }
+        }
+    }
     let nmouse = Nmouse::start(&registry).await;
     println!("http://{}", nmouse.address);
     tokio::signal::ctrl_c().await.ok();

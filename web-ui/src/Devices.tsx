@@ -3,7 +3,7 @@ import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import { disconnect } from "./actions";
 import { changeSender, fetchResource } from "./api";
 import { confirm, showError } from "./feedback";
-import { byName, fullName, nameOf, state } from "./state";
+import { byGroup, byName, fullName, nameOf, state } from "./state";
 import type { DeviceView } from "./types/DeviceView";
 import type { LegView } from "./types/LegView";
 import type { NodeView } from "./types/NodeView";
@@ -26,6 +26,18 @@ function Row(props: { name: string; children: JSX.Element }) {
       <dt>{props.name}</dt>
       <dd>{props.children}</dd>
     </>
+  );
+}
+
+function Group(props: { it: SenderView | ReceiverView }) {
+  return (
+    <Show when={props.it.group}>
+      {(group) => (
+        <Row name="Group">
+          {group().name} <span class="faint">as {group().role}</span>
+        </Row>
+      )}
+    </Show>
   );
 }
 
@@ -159,6 +171,7 @@ function Sender(props: { sender: SenderView }) {
         <Show when={props.sender.description}>
           <Row name="Description">{props.sender.description}</Row>
         </Show>
+        <Group it={props.sender} />
         <Row name="Format">
           {props.sender.summary || props.sender.format || "unknown"}
         </Row>
@@ -245,6 +258,7 @@ function Receiver(props: { receiver: ReceiverView }) {
         <Show when={props.receiver.description}>
           <Row name="Description">{props.receiver.description}</Row>
         </Show>
+        <Group it={props.receiver} />
         <Row name="Accepts">
           {[props.receiver.format, props.receiver.summary]
             .filter(Boolean)
@@ -321,7 +335,7 @@ function Device(props: { device: DeviceView }) {
   const mine = <T extends SenderView | ReceiverView>(all: Record<string, T>) =>
     Object.values(all)
       .filter((it) => it.deviceId === props.device.id)
-      .sort(byName);
+      .sort(byGroup);
   const senders = createMemo(() => mine(state.senders));
   const receivers = createMemo(() => mine(state.receivers));
   return (

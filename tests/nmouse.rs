@@ -215,6 +215,50 @@ async fn changes_by_other_controllers_are_shown() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_new_route_is_not_stale_until_its_address_is_known() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let first = FakeDevice::start(&registry, "first").await;
+    let second = FakeDevice::start(&registry, "second").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&first).await;
+    nmouse.wait_for_device(&second).await;
+    let address = async |key: &str, ip: &str| {
+        nmouse
+            .wait_for(key, |v| v.unwrap()["legs"][0]["destinationIp"] == ip)
+            .await;
+    };
+    second.activate(
+        second.sender,
+        json!({ "transport_params": [{ "destination_ip": "239.0.0.9" }] }),
+    );
+    address(&format!("state/senders/{}", second.sender), "239.0.0.9").await;
+    let receiver = format!("state/receivers/{}", first.receiver);
+    let connect = |sender, ip: &str| {
+        first.activate(
+            first.receiver,
+            json!({
+                "master_enable": true, "sender_id": sender,
+                "transport_params": [{ "multicast_ip": ip }, { "rtp_enabled": false }]
+            }),
+        );
+    };
+    connect(first.sender, "239.0.0.1");
+    address(&receiver, "239.0.0.1").await;
+
+    // the registry reports the new sender before the device has been asked for the address
+    first.state.behaviour.lock().unwrap().delay = Duration::from_millis(500);
+    connect(second.sender, "239.0.0.9");
+    let route = format!("state/routes/{}", first.receiver);
+    let changed = nmouse
+        .wait_for(&route, |r| r.unwrap()["senderId"] == json!(second.sender))
+        .await
+        .unwrap();
+    assert_eq!(changed["stale"], false);
+    address(&receiver, "239.0.0.9").await;
+    assert_eq!(nmouse.get(&route).unwrap()["stale"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn inactive_senders_are_handled_according_to_the_policy() {
     let (registry, _task) = FakeRegistry::start().await;
     let device = FakeDevice::start(&registry, "device").await;
@@ -289,8 +333,16 @@ async fn failures_are_reported() {
     let (status, body) = nmouse.connect(tx.sender, rx.receiver, None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(body["message"].as_str().unwrap().contains("out of cheese"));
-    let route = nmouse.wait_for_route(rx.receiver, "failed").await;
-    assert!(route["error"].as_str().unwrap().contains("out of cheese"));
+    // not that of the previous attempt, which may still be shown for a moment
+    nmouse
+        .wait_for(&format!("state/routes/{}", rx.receiver), |r| {
+            r.is_some_and(|r| {
+                r["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("out of cheese"))
+            })
+        })
+        .await;
 
     // incompatible
     let mut receiver = registry.get("receivers", rx.receiver);

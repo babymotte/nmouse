@@ -74,6 +74,8 @@ pub struct RegistryService {
     pub url: String,
     /// 0 is the highest priority; 100 and above are for development.
     pub priority: u32,
+    /// The API versions to choose from, newest first.
+    pub versions: Vec<ApiVersion>,
     pub source: DiscoverySource,
 }
 
@@ -101,17 +103,19 @@ pub fn from_advertisement(
 ) -> Option<RegistryService> {
     let proto = txt("api_proto").unwrap_or_else(|| "http".to_owned());
     let auth = txt("api_auth").unwrap_or_else(|| "false".to_owned());
-    let versions = txt("api_ver").unwrap_or_default();
+    let advertised = txt("api_ver").unwrap_or_default();
     if proto != "http" || auth != "false" {
         debug!("Ignoring Query API '{name}' ({proto}, authorization {auth}).");
         return None;
     }
-    if !versions
+    let parsed: Vec<ApiVersion> = advertised
         .split(',')
-        .filter_map(|v| v.trim().parse::<ApiVersion>().ok())
-        .any(|v| VERSIONS.contains(&v))
-    {
-        debug!("Ignoring Query API '{name}', it supports {versions}.");
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    let mut versions = VERSIONS.to_vec();
+    versions.retain(|v| parsed.contains(v));
+    if versions.is_empty() {
+        debug!("Ignoring Query API '{name}', it supports {advertised}.");
         return None;
     }
     let priority = txt("pri")
@@ -121,6 +125,7 @@ pub fn from_advertisement(
         name,
         url,
         priority,
+        versions,
         source,
     })
 }
@@ -149,6 +154,7 @@ pub fn configured(url: &str) -> Option<RegistryService> {
         name: "configured".to_owned(),
         url,
         priority: CONFIGURED_PRIORITY,
+        versions: VERSIONS.to_vec(),
         source: DiscoverySource::Configured,
     })
 }
@@ -538,12 +544,14 @@ mod test {
     fn usable_registries_are_taken() {
         let registry = advertised(&[
             ("api_proto", "http"),
-            ("api_ver", "v1.0,v1.1,v1.2,v1.3"),
+            ("api_ver", "v1.0,v1.2,v2.0"),
             ("api_auth", "false"),
             ("pri", "10"),
         ])
         .expect("usable");
         assert_eq!(registry.priority, 10);
+        let versions: Vec<_> = registry.versions.iter().map(|v| v.to_string()).collect();
+        assert_eq!(versions, ["v1.2", "v1.0"]);
     }
 
     #[test]

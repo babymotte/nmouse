@@ -68,24 +68,31 @@ impl Default for DeviceState {
     }
 }
 
-/// The URLs of a device's Connection API without trailing slash, newest version first.
+/// The URLs of a device's Connection API without trailing slash, newest version first. Those that
+/// need authorization come last. They are worth a try because not all devices enforce it, and
+/// otherwise the user gets to see the actual reason.
 fn connection_apis(device: &Device) -> Vec<String> {
-    let mut apis: Vec<(ApiVersion, String)> = device
+    let mut apis: Vec<(bool, ApiVersion, String)> = device
         .controls
         .iter()
-        .filter(|control| control.authorization != Some(true))
         .filter_map(|control| {
             let version: ApiVersion = control
                 .control_type
                 .strip_prefix(CONTROL_TYPE)?
                 .parse()
                 .ok()?;
-            (version.major == 1).then(|| (version, control.href.trim_end_matches('/').to_owned()))
+            (version.major == 1).then(|| {
+                (
+                    control.authorization == Some(true),
+                    version,
+                    control.href.trim_end_matches('/').to_owned(),
+                )
+            })
         })
         .collect();
     // stable, i.e. keeps the device's order within a version
-    apis.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
-    apis.into_iter().map(|(_, url)| url).collect()
+    apis.sort_by_key(|(protected, version, _)| (*protected, std::cmp::Reverse(*version)));
+    apis.into_iter().map(|(_, _, url)| url).collect()
 }
 
 impl ConnectionClient {
@@ -304,7 +311,7 @@ mod test {
     use serde_json::json;
 
     #[test]
-    fn newest_connection_api_comes_first() {
+    fn newest_connection_api_without_authorization_comes_first() {
         let device: Device = serde_json::from_value(json!({
             "id": Uuid::nil(), "version": "1:0", "label": "", "type": "x", "node_id": Uuid::nil(),
             "controls": [
@@ -319,7 +326,12 @@ mod test {
         .unwrap();
         assert_eq!(
             connection_apis(&device),
-            ["http://a/v1.1", "http://b/v1.1", "http://a/v1.0"]
+            [
+                "http://a/v1.1",
+                "http://b/v1.1",
+                "http://a/v1.0",
+                "http://c"
+            ]
         );
     }
 }

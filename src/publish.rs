@@ -10,7 +10,10 @@ use crate::{
     keys,
     model::{Model, Receiver, Sender, SharedModel, store::Entry},
 };
-use nmos_rs::{common::Rational, is_04::v1_3::Clock};
+use nmos_rs::{
+    common::{Rational, TaiTimestamp},
+    is_04::v1_3::Clock,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
@@ -241,6 +244,14 @@ fn endpoint(model: &Model, id: Uuid) -> (Option<&EndpointState>, Option<&DeviceE
     }
 }
 
+/// The state of a sender or receiver unless it changed since it was read.
+fn current_endpoint(model: &Model, id: Uuid, version: TaiTimestamp) -> Option<&EndpointState> {
+    let endpoint = model.endpoints.get(&id)?;
+    (endpoint.version == version)
+        .then_some(endpoint.state.as_ref().ok())
+        .flatten()
+}
+
 fn short_transport(transport: &str) -> String {
     transport
         .trim_start_matches("urn:x-nmos:transport:")
@@ -335,13 +346,14 @@ fn route_view(model: &Model, receiver: &Receiver) -> Option<RouteView> {
             _ => (RouteState::External, None),
         },
     };
-    let stale =
-        sender_id.is_some_and(
-            |sender| match (endpoint(model, sender).0, endpoint(model, id).0) {
-                (Some(sender), Some(receiver)) => is_stale(sender, receiver),
-                _ => false,
-            },
-        );
+    let stale = sender_id
+        .and_then(|sender| {
+            let sender =
+                current_endpoint(model, sender, model.senders.get(&sender)?.data.core.version)?;
+            let receiver = current_endpoint(model, id, receiver.core.version)?;
+            Some(is_stale(sender, receiver))
+        })
+        .unwrap_or(false);
     Some(RouteView {
         receiver_id: id,
         sender_id,

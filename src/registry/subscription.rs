@@ -1,10 +1,7 @@
 //! Keeps the model in sync with a registry by means of the Query API's WebSocket subscriptions.
 
 use super::discovery::RegistryService;
-use crate::model::{
-    Change, Kind, Origin, RegistryStatus, SharedModel,
-    parse::{VERSIONS, id_of},
-};
+use crate::model::{Change, Kind, Origin, RegistryStatus, SharedModel, parse::id_of};
 use futures_util::{SinkExt, StreamExt, future::try_join_all};
 use nmos_rs::{
     common::ApiVersion,
@@ -227,6 +224,7 @@ impl Session<'_> {
         }
     }
 
+    /// The newest version that was advertised and that the registry actually has.
     async fn negotiate_version(&self) -> Result<ApiVersion, RegistryError> {
         let url = format!("{}/x-nmos/query/", self.service.url);
         let versions: Vec<String> = ok(self.http.get(url).send().await?)?.json().await?;
@@ -234,8 +232,10 @@ impl Session<'_> {
             .iter()
             .filter_map(|v| v.trim_end_matches('/').parse().ok())
             .collect();
-        VERSIONS
-            .into_iter()
+        self.service
+            .versions
+            .iter()
+            .copied()
             .find(|v| supported.contains(v))
             .ok_or_else(|| RegistryError::Versions(versions.join(", ")))
     }

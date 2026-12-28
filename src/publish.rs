@@ -6,16 +6,18 @@ use crate::{
         compat::{self, Compatibility, Properties, format_name},
         endpoint::{EndpointState, is_stale},
         mapping::Mapping,
+        monitor::{CounterKind, Status},
         route::{Phase, is_inactive},
     },
     keys,
-    model::{Model, Receiver, Sender, SharedModel, store::Entry},
+    model::{Kind, Model, Receiver, Sender, SharedModel, store::Entry},
 };
 use nmos_rs::{
     bcp_002_01::v1_0::{GroupHint, GroupId, GroupScope},
     common::{Rational, TaiTimestamp},
     is_04::v1_3::Clock,
     is_08::v1_0::{Input, Output, Parent},
+    ms_05_02::v1_0::NcPropertyId,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -115,6 +117,75 @@ view! {
 }
 
 view! {
+    pub enum Health {
+        Inactive,
+        /// Not relevant for this sender or receiver.
+        NotUsed,
+        Healthy,
+        PartiallyHealthy,
+        Unhealthy,
+        Unknown,
+    }
+}
+
+view! {
+    /// The status of a sender or receiver, as reported by its device.
+    pub struct StatusView {
+        pub id: Uuid,
+        pub health: Health,
+        /// May be about a problem in the past.
+        pub message: Option<String>,
+        pub domains: Vec<DomainView>,
+        pub synchronization_source: Option<String>,
+        pub counters: Vec<CounterView>,
+    }
+}
+
+view! {
+    pub enum Domain {
+        Link,
+        /// Whether a receiver gets the packets.
+        Connection,
+        /// Whether a sender gets rid of the packets.
+        Transmission,
+        Synchronization,
+        /// Whether what a receiver gets is valid.
+        Stream,
+        /// Whether what a sender is to send is valid.
+        Essence,
+    }
+}
+
+view! {
+    pub struct DomainView {
+        pub domain: Domain,
+        pub health: Health,
+        pub message: Option<String>,
+        /// How often the status got worse.
+        #[ts(type = "number")]
+        pub transitions: u64,
+    }
+}
+
+view! {
+    pub struct CounterView {
+        pub kind: CounterKindView,
+        pub name: String,
+        pub description: Option<String>,
+        #[ts(type = "number")]
+        pub value: u64,
+    }
+}
+
+view! {
+    pub enum CounterKindView {
+        LostPackets,
+        LatePackets,
+        TransmissionErrors,
+    }
+}
+
+view! {
     pub struct NodeView {
         pub id: Uuid,
         pub label: String,
@@ -166,6 +237,8 @@ view! {
         pub fault: Option<String>,
         pub control: ControlState,
         pub control_error: Option<String>,
+        /// Why the status of its senders and receivers is not known although it has it.
+        pub monitoring_error: Option<String>,
     }
 }
 
@@ -538,6 +611,7 @@ fn views(model: &Model) -> Views {
                 _ => ControlState::None,
             },
             control_error: error.map(|e| e.to_string()),
+            monitoring_error: model.monitoring_errors.get(id).map(|e| e.to_string()),
         };
         add(format!("devices/{id}"), serde_json::to_value(view));
     }
@@ -562,6 +636,13 @@ fn views(model: &Model) -> Views {
         }
     }
 
+    for (id, status) in &model.statuses {
+        if model.senders.contains_key(id) || model.receivers.contains_key(id) {
+            let view = status_view(*id, status);
+            add(format!("statuses/{id}"), serde_json::to_value(view));
+        }
+    }
+
     let mut signatures = BTreeMap::new();
     for (id, entry) in &model.senders {
         let properties = Properties::of(&entry.data, model);
@@ -577,6 +658,60 @@ fn views(model: &Model) -> Views {
         }
     }
     views
+}
+
+fn status_view(id: Uuid, status: &Status) -> StatusView {
+    let property = |level, index| status.properties.get(&NcPropertyId::new(level, index));
+    let text = |level, index| {
+        let text = property(level, index)?.as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let health = |level, index, neutral| match property(level, index).and_then(Value::as_u64) {
+        Some(0) => neutral,
+        Some(1) => Health::Healthy,
+        Some(2) => Health::PartiallyHealthy,
+        Some(3) => Health::Unhealthy,
+        _ => Health::Unknown,
+    };
+    // each status is followed by its message and its counter
+    let domain = |domain, index, neutral| DomainView {
+        domain,
+        health: health(4, index, neutral),
+        message: text(4, index + 1),
+        transitions: property(4, index + 2)
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+    };
+    let (transport, content) = if status.kind == Kind::Sender {
+        (Domain::Transmission, Domain::Essence)
+    } else {
+        (Domain::Connection, Domain::Stream)
+    };
+    let counters = status.counters.iter().flat_map(|(kind, counters)| {
+        counters.iter().map(|counter| CounterView {
+            kind: match kind {
+                CounterKind::Lost => CounterKindView::LostPackets,
+                CounterKind::Late => CounterKindView::LatePackets,
+                CounterKind::TransmissionError => CounterKindView::TransmissionErrors,
+            },
+            name: counter.name.clone(),
+            description: counter.description.clone(),
+            value: counter.value,
+        })
+    });
+    StatusView {
+        id,
+        health: health(3, 1, Health::Inactive),
+        message: text(3, 2),
+        domains: vec![
+            domain(Domain::Link, 1, Health::Unknown),
+            domain(transport, 4, Health::Inactive),
+            domain(Domain::Synchronization, 7, Health::NotUsed),
+            domain(content, 11, Health::Inactive),
+        ],
+        synchronization_source: text(4, 10),
+        counters: counters.collect(),
+    }
 }
 
 fn mapping_view(

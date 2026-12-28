@@ -1,4 +1,4 @@
-//! A client for the APIs of devices: IS-05 and IS-08.
+//! A client for the HTTP APIs of devices: IS-05 and IS-08.
 
 use crate::model::{Device, Kind};
 use nmos_rs::{
@@ -31,6 +31,8 @@ pub enum Api {
     Connection,
     /// IS-08
     ChannelMapping,
+    /// IS-12, which uses a WebSocket
+    Control,
 }
 
 impl Api {
@@ -38,6 +40,7 @@ impl Api {
         match self {
             Self::Connection => "urn:x-nmos:control:sr-ctrl/",
             Self::ChannelMapping => "urn:x-nmos:control:cm-ctrl/",
+            Self::Control => "urn:x-nmos:control:ncp/",
         }
     }
 
@@ -51,6 +54,7 @@ impl fmt::Display for Api {
         f.write_str(match self {
             Self::Connection => "IS-05 Connection API",
             Self::ChannelMapping => "IS-08 Channel Mapping API",
+            Self::Control => "IS-12 Control Protocol",
         })
     }
 }
@@ -68,7 +72,7 @@ pub enum DeviceError {
 }
 
 /// An error including its causes, which is where reqwest has the interesting part.
-fn describe(error: &dyn std::error::Error) -> String {
+pub(super) fn describe(error: &dyn std::error::Error) -> String {
     let mut description = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -101,10 +105,10 @@ impl Default for DeviceState {
 }
 
 impl Api {
-    /// The URLs of the API without trailing slash, newest version first. Those that
+    /// The URLs of the API, newest version first, without trailing slash unless it matters. Those that
     /// need authorization come last. They are worth a try because not all devices enforce it, and
     /// otherwise the user gets to see the actual reason.
-    fn urls(self, device: &Device) -> Vec<String> {
+    pub(super) fn urls(self, device: &Device) -> Vec<String> {
         let mut apis: Vec<(bool, ApiVersion, String)> = device
             .controls
             .iter()
@@ -114,11 +118,16 @@ impl Api {
                     .strip_prefix(self.control_type())?
                     .parse()
                     .ok()?;
+                let href = match self {
+                    // used as it is
+                    Self::Control => control.href.as_str(),
+                    _ => control.href.trim_end_matches('/'),
+                };
                 (version.major == 1).then(|| {
                     (
                         control.authorization == Some(true),
                         version,
-                        control.href.trim_end_matches('/').to_owned(),
+                        href.to_owned(),
                     )
                 })
             })

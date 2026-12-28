@@ -676,3 +676,99 @@ async fn impossible_mappings_are_rejected() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(body["message"].as_str().unwrap().contains("locked"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_health_of_senders_and_receivers_is_shown() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    device.add_monitors();
+    let nmouse = Nmouse::start(&registry).await;
+    let key = |id: Uuid| format!("state/statuses/{id}");
+    let (sender, receiver) = (key(device.sender), key(device.receiver));
+    let is =
+        |health: &'static str| move |s: Option<&Value>| s.is_some_and(|s| s["health"] == health);
+    let status = nmouse.wait_for(&receiver, is("healthy")).await.unwrap();
+    let domains = |status: &Value| -> Vec<Value> {
+        let domains = status["domains"].as_array().unwrap().iter();
+        domains.map(|d| d["domain"].clone()).collect()
+    };
+    assert_eq!(
+        domains(&status),
+        ["link", "connection", "synchronization", "stream"]
+    );
+    let status = nmouse.wait_for(&sender, is("healthy")).await.unwrap();
+    assert_eq!(
+        domains(&status),
+        ["link", "transmission", "synchronization", "essence"]
+    );
+
+    // counters are read along with a changed status
+    let counter = |s: Option<&Value>| s.unwrap()["counters"][0]["value"].clone();
+    device
+        .state
+        .monitors
+        .lock()
+        .unwrap()
+        .get_mut(&12)
+        .unwrap()
+        .counter = 7;
+    device.set_status(12, (4, 4), json!(2));
+    device.set_status(12, (4, 5), json!("One leg is down"));
+    device.set_status(12, (3, 1), json!(2));
+    let status = nmouse
+        .wait_for(&receiver, |s| is("partiallyHealthy")(s) && counter(s) == 7)
+        .await
+        .unwrap();
+    assert_eq!(status["counters"][0]["kind"], "lostPackets");
+    assert_eq!(status["domains"][1]["message"], "One leg is down");
+    assert!(is("healthy")(nmouse.get(&sender).as_ref()));
+
+    let reset = async |id: Uuid| {
+        let url = nmouse.url(&format!("statuses/{id}/reset"));
+        nmouse.send(nmouse.http.post(url)).await
+    };
+    let (code, body) = reset(device.receiver).await;
+    assert_eq!(code, NO_CONTENT, "{body}");
+    nmouse.wait_for(&receiver, |s| counter(s) == 0).await;
+    assert_eq!(reset(Uuid::nil()).await.0, StatusCode::NOT_FOUND);
+
+    // a receiver that is added and another one that is removed later on
+    let other = device.add("receivers", "other", "a:b");
+    device.add_monitor(13, false, other);
+    nmouse.wait_for(&key(other), is("healthy")).await;
+    device.state.monitors.lock().unwrap().remove(&13);
+    device.add_monitor(12, false, device.receiver);
+    nmouse.wait_for(&key(other), |s| s.is_none()).await;
+    nmouse.wait_for(&receiver, is("healthy")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_health_is_unknown_without_a_connection() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    device.add_monitors();
+    let nmouse = Nmouse::start(&registry).await;
+    let key = format!("state/statuses/{}", device.receiver);
+    let device_key = format!("state/devices/{}", device.device);
+    nmouse.wait_for(&key, |s| s.is_some()).await;
+
+    device.state.behaviour.lock().unwrap().error = Some("no".to_owned());
+    device.drop_control();
+    nmouse.wait_for(&key, |s| s.is_none()).await;
+    nmouse
+        .wait_for(&device_key, |d| d.unwrap()["monitoringError"].is_string())
+        .await;
+
+    // what changed in the meantime is found out after reconnecting
+    device.set_status(12, (3, 1), json!(3));
+    device.state.behaviour.lock().unwrap().error = None;
+    nmouse
+        .wait_for(&key, |s| s.is_some_and(|s| s["health"] == "unhealthy"))
+        .await;
+    nmouse
+        .wait_for(&device_key, |d| d.unwrap()["monitoringError"].is_null())
+        .await;
+
+    registry.remove("devices", device.device);
+    nmouse.wait_for(&key, |s| s.is_none()).await;
+}

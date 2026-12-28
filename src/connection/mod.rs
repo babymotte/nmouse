@@ -1,9 +1,11 @@
-//! Control of senders and receivers by means of IS-05 and of channel mappings by means of IS-08.
+//! Control of senders and receivers by means of IS-05 and of channel mappings by means of IS-08, and
+//! monitoring by means of IS-12.
 
 pub mod client;
 pub mod compat;
 pub mod endpoint;
 pub mod mapping;
+pub mod monitor;
 pub mod reader;
 pub mod restore;
 pub mod route;

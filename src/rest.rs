@@ -5,6 +5,7 @@ use crate::{
     connection::{
         client::DeviceError,
         mapping::Mapper,
+        monitor::Monitors,
         route::{LegChange, RouteError, Router},
     },
     model::{Kind, SharedModel},
@@ -30,6 +31,7 @@ pub struct Api {
     pub model: SharedModel,
     pub router: Router,
     pub mapper: Mapper,
+    pub monitors: Monitors,
     pub settings: SettingsStore,
     pub tokens: Tokens,
 }
@@ -166,6 +168,7 @@ pub fn routes(api: Api) -> HttpRouter {
             "/api/v1/devices/{id}/mapping/refresh",
             post(refresh_mapping),
         )
+        .route("/api/v1/statuses/{id}/reset", post(reset_status))
         .route("/api/v1/settings", put(save_settings))
         .route("/api/v1/resources/{kind}/{id}", get(resource))
         .fallback(get(asset))
@@ -240,6 +243,11 @@ async fn change_mapping(
 
 async fn refresh_mapping(State(api): State<Api>, Path(device): Path<Uuid>) -> Result<StatusCode> {
     finish(async move { api.mapper.refresh(device).await }).await
+}
+
+/// Resets the messages and counters of a sender or receiver.
+async fn reset_status(State(api): State<Api>, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    finish(async move { api.monitors.reset(id).await }).await
 }
 
 async fn finish(

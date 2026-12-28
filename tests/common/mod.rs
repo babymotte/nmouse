@@ -240,6 +240,20 @@ pub struct DeviceState {
     /// The mapping by output and channel.
     map: Mutex<Value>,
     device: Uuid,
+    /// The objects of the control protocol by ID.
+    pub monitors: Mutex<BTreeMap<u64, FakeMonitor>>,
+    /// Notifications for everyone who is connected, `None` closes the connections.
+    control: broadcast::Sender<Option<Value>>,
+}
+
+/// The status monitor of a sender or receiver.
+#[derive(Clone)]
+pub struct FakeMonitor {
+    is_sender: bool,
+    /// By level and index.
+    properties: BTreeMap<(u64, u64), Value>,
+    /// Lost packets or transmission errors.
+    pub counter: u64,
 }
 
 /// A device with a sender and a receiver.
@@ -268,6 +282,8 @@ impl FakeDevice {
             state: Arc::new(DeviceState {
                 io: Mutex::default(),
                 map: Mutex::default(),
+                monitors: Mutex::default(),
+                control: broadcast::channel(100).0,
                 device: id,
                 registry: registry.clone(),
                 behaviour: Mutex::default(),
@@ -285,6 +301,7 @@ impl FakeDevice {
         };
         let app = Router::new()
             .route("/c/v1.1/single/{kind}/{id}/{what}", get(read).patch(stage))
+            .route("/ncp/", get(control))
             .route("/m/v1.0/{*path}", get(read_mapping).post(change_mapping))
             .with_state(device.state.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -453,6 +470,66 @@ impl FakeDevice {
         );
     }
 
+    /// Adds the control protocol with monitors for the sender (object 11) and receiver (object 12),
+    /// which are healthy.
+    pub fn add_monitors(&self) {
+        self.add_monitor(11, true, self.sender);
+        self.add_monitor(12, false, self.receiver);
+        let registry = &self.state.registry;
+        let mut device = registry.get("devices", self.device);
+        device["version"] = json!(version());
+        device["controls"].as_array_mut().unwrap().push(json!({
+            "type": "urn:x-nmos:control:ncp/v1.0",
+            "href": format!("{}/ncp/", self.url.replace("http", "ws"))
+        }));
+        registry.put("devices", device);
+    }
+
+    /// Adds the monitor of a sender or receiver to a block.
+    pub fn add_monitor(&self, oid: u64, is_sender: bool, resource: Uuid) {
+        let kind = if is_sender { "sender" } else { "receiver" };
+        let mut properties: BTreeMap<_, _> = [((3, 1), json!(1)), ((3, 2), Value::Null)].into();
+        for index in [1, 4, 7, 11] {
+            properties.insert((4, index), json!(1));
+            properties.insert((4, index + 1), Value::Null);
+            properties.insert((4, index + 2), json!(0));
+        }
+        properties.insert((4, 10), json!("00-01"));
+        let touchpoint = json!([{ "contextNamespace": "x-nmos",
+            "resource": { "resourceType": kind, "id": resource } }]);
+        properties.insert((1, 7), touchpoint);
+        let monitor = FakeMonitor {
+            is_sender,
+            properties,
+            counter: 0,
+        };
+        self.state.monitors.lock().unwrap().insert(oid, monitor);
+        // the members of the block have changed
+        self.notify(10, (2, 2), json!([]));
+    }
+
+    pub fn set_status(&self, oid: u64, property: (u64, u64), value: Value) {
+        let mut monitors = self.state.monitors.lock().unwrap();
+        let monitor = monitors.get_mut(&oid).unwrap();
+        monitor.properties.insert(property, value.clone());
+        drop(monitors);
+        self.notify(oid, property, value);
+    }
+
+    fn notify(&self, oid: u64, (level, index): (u64, u64), value: Value) {
+        let notification = json!({
+            "oid": oid, "eventId": { "level": 1, "index": 1 },
+            "eventData": { "propertyId": { "level": level, "index": index },
+                "changeType": 0, "value": value, "sequenceItemIndex": null }
+        });
+        self.state.control.send(Some(notification)).ok();
+    }
+
+    /// Closes the connections of the control protocol.
+    pub fn drop_control(&self) {
+        self.state.control.send(None).ok();
+    }
+
     /// Changes what a sender or receiver does like another controller would.
     pub fn activate(&self, id: Uuid, change: Value) {
         let is_sender = self.state.active.lock().unwrap()[&id.to_string()]
@@ -498,6 +575,81 @@ async fn read(
             ([("content-type", "application/sdp")], sdp).into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn control(State(state): State<Arc<DeviceState>>, upgrade: WebSocketUpgrade) -> Response {
+    if let Some(response) = misbehave(&state).await {
+        return response;
+    }
+    upgrade.on_upgrade(async move |mut socket: WebSocket| {
+        let mut events = state.control.subscribe();
+        let mut subscriptions = Vec::new();
+        loop {
+            let answer = tokio::select! {
+                event = events.recv() => match event.unwrap() {
+                    Some(it) if subscriptions.contains(&it["oid"]) => {
+                        json!({ "messageType": 2, "notifications": [it] })
+                    }
+                    Some(_) => continue,
+                    None => break,
+                },
+                message = socket.recv() => {
+                    let Some(Ok(message)) = message else { break };
+                    let Message::Text(text) = message else { continue };
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    if request["messageType"] == 3 {
+                        subscriptions = request["subscriptions"].as_array().unwrap().clone();
+                        json!({ "messageType": 4, "subscriptions": subscriptions })
+                    } else {
+                        let commands = request["commands"].as_array().unwrap().iter();
+                        let responses: Vec<_> = commands
+                            .map(|it| json!({ "handle": it["handle"], "result": execute(&state, it) }))
+                            .collect();
+                        json!({ "messageType": 1, "responses": responses })
+                    }
+                }
+            };
+            if socket.send(Message::Text(answer.to_string().into())).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn execute(state: &DeviceState, command: &Value) -> Value {
+    let mut monitors = state.monitors.lock().unwrap();
+    let number = |value: &Value| value.as_u64().unwrap();
+    let id = |value: &Value| (number(&value["level"]), number(&value["index"]));
+    let (oid, method) = (number(&command["oid"]), id(&command["methodId"]));
+    if (oid, method) == (1, (2, 1)) {
+        let member = |oid: u64, owner: u64, class: Value| {
+            json!({ "role": format!("object-{oid}"), "oid": oid, "constantOid": true,
+                "classId": class, "userLabel": null, "owner": owner, "description": null })
+        };
+        let mut members = vec![member(2, 1, json!([1, 3, 1])), member(10, 1, json!([1, 1]))];
+        members.extend(monitors.iter().map(|(oid, monitor)| {
+            let class = if monitor.is_sender { 2 } else { 1 };
+            member(*oid, 10, json!([1, 2, 2, class]))
+        }));
+        return json!({ "status": 200, "value": members });
+    }
+    let Some(monitor) = monitors.get_mut(&oid) else {
+        return json!({ "status": 404, "errorMessage": "There is no such object" });
+    };
+    let counter = json!([{ "name": "eth0", "value": monitor.counter, "description": null }]);
+    match (method, monitor.is_sender) {
+        ((1, 1), _) => match monitor.properties.get(&id(&command["arguments"]["id"])) {
+            Some(value) => json!({ "status": 200, "value": value }),
+            None => json!({ "status": 502, "errorMessage": "There is no such property" }),
+        },
+        ((4, 1), _) => json!({ "status": 200, "value": counter }),
+        ((4, 2), false) => json!({ "status": 200, "value": [] }),
+        ((4, 3), false) | ((4, 2), true) => {
+            monitor.counter = 0;
+            json!({ "status": 200 })
+        }
+        _ => json!({ "status": 501, "errorMessage": "There is no such method" }),
     }
 }
 

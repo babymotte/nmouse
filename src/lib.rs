@@ -17,6 +17,7 @@ use crate::{
         client::ConnectionClient,
         endpoint::EndpointReader,
         mapping::{Mapper, MappingReader},
+        monitor::Monitors,
         reader,
         route::Router,
     },
@@ -85,6 +86,7 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
     let (model, changes) = SharedModel::new();
     let router = Router::new(model.clone(), client.clone(), settings.subscribe());
     let mapper = Mapper::new(model.clone(), client.clone());
+    let monitors = Monitors::new(model.clone());
 
     macro_rules! spawn {
         ($name:literal, $run:expr) => {
@@ -138,6 +140,10 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
         spawn!("mappings", |s| reader::run(s, model, reader));
     }
     {
+        let monitors = monitors.clone();
+        spawn!("monitors", |s| monitors.run(s));
+    }
+    {
         let model = model.clone();
         spawn!("publisher", |s| publish::run(s, model, wb));
     }
@@ -166,6 +172,7 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
         model,
         router,
         mapper,
+        monitors,
         settings,
         tokens,
     }));

@@ -5,7 +5,10 @@ use super::{
     parse::{Kind, Resource, id_of, parse},
     resources::{Device, Flow, Node, Receiver, Sender, Source},
 };
-use crate::connection::{endpoint::Endpoint, mapping::Mapping, route::RouteOperation};
+use crate::connection::{
+    client::DeviceError, endpoint::Endpoint, mapping::Mapping, monitor::Status,
+    route::RouteOperation,
+};
 use nmos_rs::common::ApiVersion;
 use serde_json::Value;
 use std::{
@@ -72,6 +75,10 @@ pub struct Model {
     pub endpoints: HashMap<Uuid, Endpoint>,
     /// The channel mappings by device, only of those with IS-08.
     pub mappings: HashMap<Uuid, Mapping>,
+    /// What the monitors of senders and receivers report, only of those that have one.
+    pub statuses: HashMap<Uuid, Status>,
+    /// Why devices that offer the control protocol can't be monitored.
+    pub monitoring_errors: HashMap<Uuid, DeviceError>,
     /// Ongoing and failed changes of routes by receiver.
     pub operations: BTreeMap<Uuid, RouteOperation>,
 }

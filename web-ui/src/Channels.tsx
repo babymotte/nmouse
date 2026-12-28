@@ -30,17 +30,15 @@ function createView() {
   const [collapsedColumns, setCollapsedColumns] = createSignal(
     new Set<string>(),
   );
-  const [rowFilter, setRowFilter] = createSignal("");
-  const [columnFilter, setColumnFilter] = createSignal("");
+  /** For receivers or senders. The device's own channels are few or merely numbered. */
+  const [filter, setFilter] = createSignal("");
   return {
     collapsedRows,
     setCollapsedRows,
     collapsedColumns,
     setCollapsedColumns,
-    rowFilter,
-    setRowFilter,
-    columnFilter,
-    setColumnFilter,
+    filter,
+    setFilter,
   };
 }
 
@@ -161,7 +159,7 @@ function Mapping(props: {
       device(),
       shown().outputs,
       outputName,
-      view.rowFilter(),
+      props.direction === "outputs" ? view.filter() : "",
       view.collapsedRows(),
     ),
   );
@@ -170,7 +168,7 @@ function Mapping(props: {
       device(),
       shown().inputs,
       inputName,
-      view.columnFilter(),
+      props.direction === "inputs" ? view.filter() : "",
       view.collapsedColumns(),
     ),
   );
@@ -334,6 +332,8 @@ type Info = () => { text: string; hint: string } | null;
 
 export default function Channels(props: { direction: Direction }) {
   const view = views[props.direction];
+  const filterName =
+    props.direction === "inputs" ? "Filter receivers" : "Filter senders";
   const params = useParams<{ id?: string }>();
   const navigate = useNavigate();
   const [info, setInfo] = createSignal<Info>(() => null);
@@ -379,17 +379,10 @@ export default function Channels(props: { direction: Direction }) {
         </select>
         <input
           type="search"
-          placeholder="Filter sources"
-          aria-label="Filter sources"
-          value={view.columnFilter()}
-          onInput={(e) => view.setColumnFilter(e.currentTarget.value)}
-        />
-        <input
-          type="search"
-          placeholder="Filter destinations"
-          aria-label="Filter destinations"
-          value={view.rowFilter()}
-          onInput={(e) => view.setRowFilter(e.currentTarget.value)}
+          placeholder={filterName}
+          aria-label={filterName}
+          value={view.filter()}
+          onInput={(e) => view.setFilter(e.currentTarget.value)}
         />
         <button
           disabled={!mapping() || refreshing()}

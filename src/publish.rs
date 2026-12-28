@@ -92,6 +92,8 @@ view! {
         pub id: String,
         pub name: String,
         pub description: String,
+        /// Whether the channels are sent, as opposed to those the device uses itself.
+        pub has_source: bool,
         /// The senders the channels go to.
         pub sender_ids: Vec<Uuid>,
         /// The labels of the channels.
@@ -620,6 +622,7 @@ fn mapping_view(
             id: id.clone(),
             name: name(&output.properties.name, id),
             description: output.properties.description.clone(),
+            has_source: output.source_id.is_some(),
             sender_ids: output
                 .source_id
                 .and_then(|source| senders_by_source.get(&source).cloned())

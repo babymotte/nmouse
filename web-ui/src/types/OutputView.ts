@@ -3,6 +3,10 @@ import type { InputChannelView } from "./InputChannelView";
 
 export type OutputView = { id: string, name: string, description: string, 
 /**
+ * Whether the channels are sent, as opposed to those the device uses itself.
+ */
+hasSource: boolean, 
+/**
  * The senders the channels go to.
  */
 senderIds: Array<string>, 

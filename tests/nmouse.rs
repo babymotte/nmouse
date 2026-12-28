@@ -567,6 +567,11 @@ async fn channels_are_mapped() {
     assert_eq!(tx["map"], json!([null, null]));
     assert_eq!(tx["routableInputs"], json!(["mics"]));
     assert_eq!(tx["unroutable"], true);
+    assert_eq!(tx["hasSource"], true);
+    assert_eq!(
+        output(Some(&mapping), "speakers").unwrap()["hasSource"],
+        false
+    );
     let inputs = mapping["inputs"].as_array().unwrap();
     let rx = inputs.iter().find(|i| i["id"] == "rx").unwrap();
     assert_eq!(rx["receiverId"], json!(device.receiver));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { planMapping, planUnmapping, type Plan } from "../src/mapping.ts";
+import { planMapping, planUnmapping, portsOf, type Plan } from "../src/mapping.ts";
 import type { InputView } from "../src/types/InputView.ts";
 import type { OutputView } from "../src/types/OutputView.ts";
 
@@ -25,6 +25,7 @@ const output = (map: string, other?: Partial<OutputView>): OutputView => {
     id: "out",
     name: "out",
     description: "",
+    hasSource: false,
     senderIds: [],
     channels: labels(channels.length),
     routableInputs: null,
@@ -105,4 +106,17 @@ test("restrictions", () => {
   assert.equal(map(output("- c0 - -"), 2, fixed, 1), "2:c1");
   assert.equal(map(output("- c0 - -"), 2, fixed, 2), "impossible");
   assert.equal(map(output("- c0 - -"), 1, fixed, 1), "1:c1");
+});
+
+test("directions only have the inputs that are of use", () => {
+  const ports = (outputs: OutputView[], direction: "inputs" | "outputs") => {
+    const shown = portsOf({ inputs, outputs }, direction);
+    return [shown.outputs.length, shown.inputs.map((it) => it.id).join("")];
+  };
+  const local = output("a0", { routableInputs: ["b"] });
+  const sent = output("-", { hasSource: true, routableInputs: ["c"] });
+  assert.deepEqual(ports([local, sent], "inputs"), [1, "ab"]);
+  assert.deepEqual(ports([local, sent], "outputs"), [1, "c"]);
+  assert.deepEqual(ports([output("-"), sent], "inputs"), [1, "abc"]);
+  assert.deepEqual(ports([sent], "inputs"), [0, ""]);
 });

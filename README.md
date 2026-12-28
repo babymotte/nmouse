@@ -8,7 +8,8 @@ Senders and receivers are grouped by device, and within it by the natural groups
 defined (BCP-002-01).
 
 For devices that offer channel mapping (IS-08), it also shows and changes which input channels their
-output channels get.
+output channels get: the inputs page has the channels a device uses itself, usually those of its
+receivers, and the outputs page the ones it sends.
 
 nmouse needs an NMOS registry (IS-04 Query API). Senders and receivers are controlled via IS-05.
 
@@ -58,7 +59,8 @@ registry can be changed in the preferences of the web UI.
 - Only RTP multicast can be routed. Other senders and receivers are listed.
 - Scheduled activations and authorization (IS-10) are not supported.
 - Changes of a channel mapping by others show up if the device reports them to the registry. IS-08
-  doesn't require that for outputs without a source. The channels page has a button to refresh.
+  doesn't require that for outputs without a source. The inputs and outputs pages have a button to
+  refresh.
 - Restoring lost connections doesn't include channel mappings.
 - A device that disappears without unregistering stays listed until the registry drops it.
 

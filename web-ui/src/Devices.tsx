@@ -3,6 +3,7 @@ import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import { disconnect } from "./actions";
 import { changeSender, fetchResource } from "./api";
 import { confirm, showError } from "./feedback";
+import { directionOf } from "./mapping";
 import { byGroup, byName, fullName, nameOf, state } from "./state";
 import type { DeviceView } from "./types/DeviceView";
 import type { LegView } from "./types/LegView";
@@ -258,22 +259,26 @@ function MappedTo(props: { receiver: ReceiverView }) {
     <Show when={outputs()}>
       {(outputs) => (
         <Row name="Mapped to">
-          <A href={`/channels/${props.receiver.deviceId}`}>
-            <Show
-              when={outputs().length > 0}
-              fallback={
-                <span
-                  class={state.routes[props.receiver.id] ? "problem" : "faint"}
-                >
-                  no output
-                </span>
-              }
-            >
-              {outputs()
-                .map((it) => it.name)
-                .join(", ")}
-            </Show>
-          </A>
+          <For
+            each={outputs()}
+            fallback={
+              <A
+                href={`/inputs/${props.receiver.deviceId}`}
+                class={state.routes[props.receiver.id] ? "problem" : "faint"}
+              >
+                nothing
+              </A>
+            }
+          >
+            {(it) => (
+              <A
+                class="chip"
+                href={`/${directionOf(it)}/${props.receiver.deviceId}`}
+              >
+                {it.name}
+              </A>
+            )}
+          </For>
         </Row>
       )}
     </Show>
@@ -388,7 +393,13 @@ function Device(props: { device: DeviceView }) {
       <Problem text={props.device.controlError ?? CONTROL[props.device.control]} />
       <Show when={state.mappings[props.device.id]}>
         <p>
-          <A href={`/channels/${props.device.id}`}>Channel mapping</A>
+          Channel mapping:{" "}
+          <A class="chip" href={`/inputs/${props.device.id}`}>
+            Inputs
+          </A>
+          <A class="chip" href={`/outputs/${props.device.id}`}>
+            Outputs
+          </A>
         </p>
       </Show>
       <h4>Senders</h4>

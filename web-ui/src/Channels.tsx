@@ -1,12 +1,19 @@
 /*
  * The channel mapping of a device (IS-08): its output channels are rows, the input channels they can
- * get are columns.
+ * get are columns. There is one page for the channels the device uses itself and one for those it
+ * sends, or else the matrix would be large and mostly consist of impossible crosspoints.
  */
 import { useNavigate, useParams } from "@solidjs/router";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { changeMapping, refreshMapping } from "./api";
 import { showError } from "./feedback";
-import { isMapped, planMapping, planUnmapping } from "./mapping";
+import {
+  isMapped,
+  planMapping,
+  planUnmapping,
+  portsOf,
+  type Direction,
+} from "./mapping";
 import Matrix, { type Cell, type Lines, type Position } from "./Matrix";
 import { byName, compareNames, fullName, nameOf, state } from "./state";
 import type { ChannelChange } from "./types/ChannelChange";
@@ -17,10 +24,32 @@ import type { OutputView } from "./types/OutputView";
 /** Until the new state has certainly arrived, or else the old one would be shown for a moment. */
 const SETTLE_MS = 200;
 
-const [collapsedRows, setCollapsedRows] = createSignal(new Set<string>());
-const [collapsedColumns, setCollapsedColumns] = createSignal(new Set<string>());
-const [rowFilter, setRowFilter] = createSignal("");
-const [columnFilter, setColumnFilter] = createSignal("");
+/** What the user chose on a page, kept while visiting others. */
+function createView() {
+  const [collapsedRows, setCollapsedRows] = createSignal(new Set<string>());
+  const [collapsedColumns, setCollapsedColumns] = createSignal(
+    new Set<string>(),
+  );
+  const [rowFilter, setRowFilter] = createSignal("");
+  const [columnFilter, setColumnFilter] = createSignal("");
+  return {
+    collapsedRows,
+    setCollapsedRows,
+    collapsedColumns,
+    setCollapsedColumns,
+    rowFilter,
+    setRowFilter,
+    columnFilter,
+    setColumnFilter,
+  };
+}
+
+const views: Record<Direction, ReturnType<typeof createView>> = {
+  inputs: createView(),
+  outputs: createView(),
+};
+/** Shown on both pages. */
+const [lastDevice, setLastDevice] = createSignal<string>();
 /** The ongoing changes by device, output and channel. */
 const [pending, setPending] = createSignal(new Map<string, ChannelChange>());
 
@@ -119,24 +148,30 @@ async function change(device: string, changes: ChannelChange[]) {
   }
 }
 
-function Mapping(props: { mapping: MappingView; onInfo: (it: Info) => void }) {
+function Mapping(props: {
+  mapping: MappingView;
+  direction: Direction;
+  onInfo: (it: Info) => void;
+}) {
+  const view = views[props.direction];
+  const shown = createMemo(() => portsOf(props.mapping, props.direction));
   const device = () => props.mapping.deviceId;
   const rows = createMemo(() =>
     lines(
       device(),
-      props.mapping.outputs,
+      shown().outputs,
       outputName,
-      rowFilter(),
-      collapsedRows(),
+      view.rowFilter(),
+      view.collapsedRows(),
     ),
   );
   const columns = createMemo(() =>
     lines(
       device(),
-      props.mapping.inputs,
+      shown().inputs,
       inputName,
-      columnFilter(),
-      collapsedColumns(),
+      view.columnFilter(),
+      view.collapsedColumns(),
     ),
   );
   const outputs = createMemo(() => channelsOf(props.mapping.outputs));
@@ -243,10 +278,10 @@ function Mapping(props: { mapping: MappingView; onInfo: (it: Info) => void }) {
     <>
       <Matrix
         rows={{
-          title: "Outputs",
+          title: "To",
           lines: rows(),
-          collapsed: collapsedRows(),
-          setCollapsed: setCollapsedRows,
+          collapsed: view.collapsedRows(),
+          setCollapsed: view.setCollapsedRows,
           heading: (key) => <ChannelHeading it={outputs().get(key)} />,
           tooltip: (key) => {
             const it = outputs().get(key);
@@ -254,10 +289,10 @@ function Mapping(props: { mapping: MappingView; onInfo: (it: Info) => void }) {
           },
         }}
         columns={{
-          title: "Inputs",
+          title: "From",
           lines: columns(),
-          collapsed: collapsedColumns(),
-          setCollapsed: setCollapsedColumns,
+          collapsed: view.collapsedColumns(),
+          setCollapsed: view.setCollapsedColumns,
           heading: (key) => <ChannelHeading it={inputs().get(key)} />,
           tooltip: (key) => {
             const it = inputs().get(key);
@@ -276,9 +311,11 @@ function Mapping(props: { mapping: MappingView; onInfo: (it: Info) => void }) {
       />
       <Show when={rows().keys.length === 0 || columns().keys.length === 0}>
         <p class="empty">
-          {rows().keys.length === 0
-            ? "There are no outputs to show."
-            : "There are no inputs to show."}
+          {shown().outputs.length === 0
+            ? props.direction === "inputs"
+              ? "This device has no channels of its own to map to."
+              : "This device has no senders with channels that can be mapped."
+            : "There are no channels to show."}
         </p>
       </Show>
     </>
@@ -295,7 +332,8 @@ function ChannelHeading(props: { it: Channel<Port> | undefined }) {
 
 type Info = () => { text: string; hint: string } | null;
 
-export default function Channels() {
+export default function Channels(props: { direction: Direction }) {
+  const view = views[props.direction];
   const params = useParams<{ id?: string }>();
   const navigate = useNavigate();
   const [info, setInfo] = createSignal<Info>(() => null);
@@ -306,7 +344,14 @@ export default function Channels() {
       .filter((it) => it !== undefined)
       .sort(byName),
   );
-  const selected = () => params.id ?? devices().at(0)?.id;
+  createEffect(() => params.id && setLastDevice(params.id));
+  const selected = () => {
+    const last = lastDevice();
+    return (
+      params.id ??
+      (last && state.mappings[last] ? last : devices().at(0)?.id)
+    );
+  };
   const mapping = () => state.mappings[selected() ?? ""];
   const refresh = async (device: string) => {
     setRefreshing(true);
@@ -320,7 +365,9 @@ export default function Channels() {
       <div class="toolbar">
         <select
           aria-label="Device"
-          onChange={(e) => navigate(`/channels/${e.currentTarget.value}`)}
+          onChange={(e) => 
+            navigate(`/${props.direction}/${e.currentTarget.value}`)
+          }
         >
           <For each={devices()}>
             {(it) => (
@@ -332,17 +379,17 @@ export default function Channels() {
         </select>
         <input
           type="search"
-          placeholder="Filter inputs"
-          aria-label="Filter inputs"
-          value={columnFilter()}
-          onInput={(e) => setColumnFilter(e.currentTarget.value)}
+          placeholder="Filter sources"
+          aria-label="Filter sources"
+          value={view.columnFilter()}
+          onInput={(e) => view.setColumnFilter(e.currentTarget.value)}
         />
         <input
           type="search"
-          placeholder="Filter outputs"
-          aria-label="Filter outputs"
-          value={rowFilter()}
-          onInput={(e) => setRowFilter(e.currentTarget.value)}
+          placeholder="Filter destinations"
+          aria-label="Filter destinations"
+          value={view.rowFilter()}
+          onInput={(e) => view.setRowFilter(e.currentTarget.value)}
         />
         <button
           disabled={!mapping() || refreshing()}
@@ -384,7 +431,11 @@ export default function Channels() {
             when={it().error === null}
             fallback={<p class="empty problem">{it().error}</p>}
           >
-            <Mapping mapping={it()} onInfo={(info) => setInfo(() => info)} />
+            <Mapping
+              mapping={it()}
+              direction={props.direction}
+              onInfo={(info) => setInfo(() => info)}
+            />
           </Show>
         )}
       </Show>

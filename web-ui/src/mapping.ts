@@ -6,6 +6,33 @@ import type { OutputView } from "./types/OutputView";
 
 type Source = InputChannelView | null;
 
+/**
+ * What a page shows: `inputs` has the channels the device uses itself, which usually come from its
+ * receivers, `outputs` those it sends.
+ */
+export type Direction = "inputs" | "outputs";
+
+export const directionOf = (output: OutputView): Direction =>
+  output.hasSource ? "outputs" : "inputs";
+
+/** The outputs of a direction and the inputs that at least one of them can get. */
+export function portsOf(
+  mapping: { inputs: InputView[]; outputs: OutputView[] },
+  direction: Direction,
+) {
+  const outputs = mapping.outputs.filter((it) => directionOf(it) === direction);
+  const inputs = mapping.inputs.filter(({ id }) =>
+    outputs.some(
+      (output) =>
+        !output.routableInputs ||
+        output.routableInputs.includes(id) ||
+        // shouldn't happen, but must not go unnoticed
+        output.map.some((source) => source?.input === id),
+    ),
+  );
+  return { inputs, outputs };
+}
+
 /** What to change, or why it isn't possible. */
 export type Plan = { changes: ChannelChange[] } | { reason: string };
 

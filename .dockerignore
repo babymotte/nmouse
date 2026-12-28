@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!build.rs
+!src
+!web-ui
+web-ui/node_modules
+web-ui/dist

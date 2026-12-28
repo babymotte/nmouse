@@ -1,0 +1,63 @@
+/* The REST API of the backend. Failed requests throw an `ApiFailure` with a message for the user. */
+import type { ApiError } from "./types/ApiError";
+import type { ConnectionRequest } from "./types/ConnectionRequest";
+import type { SenderRequest } from "./types/SenderRequest";
+import type { Session } from "./types/Session";
+import type { Settings } from "./types/Settings";
+
+export class ApiFailure extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+async function request(method: string, path: string, body?: unknown) {
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1/${path}`, {
+      method,
+      ...(body !== undefined && {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    });
+  } catch {
+    throw new ApiFailure("offline", "nmouse can't be reached.");
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    let error: ApiError;
+    try {
+      error = JSON.parse(text) as ApiError;
+    } catch {
+      error = { code: "http", message: text || response.statusText };
+    }
+    throw new ApiFailure(error.code, error.message);
+  }
+  return response;
+}
+
+export async function fetchToken(): Promise<string> {
+  const response = await request("GET", "session");
+  return ((await response.json()) as Session).token;
+}
+
+export const connectReceiver = (connection: ConnectionRequest) =>
+  request("POST", "connections", connection);
+
+export const disconnectReceiver = (receiverId: string) =>
+  request("DELETE", `connections/${receiverId}`);
+
+export const changeSender = (id: string, change: SenderRequest) =>
+  request("PATCH", `senders/${id}`, change);
+
+export const saveSettings = (settings: Settings) =>
+  request("PUT", "settings", settings);
+
+export async function fetchResource(kind: string, id: string) {
+  const response = await request("GET", `resources/${kind}/${id}`);
+  return (await response.json()) as unknown;
+}

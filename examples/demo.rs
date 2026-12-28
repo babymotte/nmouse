@@ -1,0 +1,38 @@
+//! Runs nmouse with a registry and devices that only exist in this process, for trying the web UI
+//! without NMOS equipment: `cargo run --example demo [NUMBER_OF_DEVICES]`
+
+#[allow(dead_code)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use common::{FakeDevice, FakeRegistry, Nmouse};
+use serde_json::json;
+
+#[tokio::main]
+async fn main() {
+    let count = std::env::args()
+        .nth(1)
+        .map_or(8, |arg| arg.parse().expect("a number of devices"));
+    let (registry, _task) = FakeRegistry::start().await;
+    let mut devices = Vec::new();
+    for i in 1..=count {
+        devices.push(FakeDevice::start(&registry, &format!("Device {i}")).await);
+    }
+    // some special cases
+    if let [first, second, third, fourth, ..] = &devices[..] {
+        first.activate(first.sender, json!({ "master_enable": false }));
+        second.state.behaviour.lock().unwrap().error = Some("The device is locked".to_owned());
+        let mut receiver = registry.get("receivers", third.receiver);
+        receiver["format"] = json!("urn:x-nmos:format:video");
+        receiver["caps"] = json!({ "media_types": ["video/raw"] });
+        registry.put("receivers", receiver);
+        fourth.activate(
+            fourth.receiver,
+            json!({ "master_enable": true, "sender_id": null }),
+        );
+    }
+    let nmouse = Nmouse::start(&registry).await;
+    println!("http://{}", nmouse.address);
+    tokio::signal::ctrl_c().await.ok();
+    nmouse.stop().await;
+}

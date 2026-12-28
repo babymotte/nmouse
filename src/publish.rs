@@ -1,0 +1,485 @@
+//! Derives what the web UI shows from the model and keeps it up to date in worterbuch.
+
+use crate::{
+    connection::{
+        client::DeviceError,
+        compat::{self, Compatibility, Properties, format_name},
+        endpoint::{EndpointState, is_stale},
+        route::{Phase, is_inactive},
+    },
+    keys,
+    model::{Model, Receiver, Sender, SharedModel, store::Entry},
+};
+use nmos_rs::{common::Rational, is_04::v1_3::Clock};
+use serde::Serialize;
+use serde_json::Value;
+use std::{collections::BTreeMap, time::Duration};
+use tokio::{select, time::sleep};
+use tosub::Subsystem;
+use tracing::error;
+use ts_rs::TS;
+use uuid::Uuid;
+use worterbuch_client::Worterbuch;
+
+/// Changes tend to come in bursts, e.g. when a device is registered.
+const DEBOUNCE: Duration = Duration::from_millis(20);
+
+macro_rules! view {
+    ($(#[$meta:meta])* pub struct $name:ident { $($body:tt)* }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Serialize, TS)]
+        #[serde(rename_all = "camelCase")]
+        #[ts(export, export_to = "../web-ui/src/types/")]
+        pub struct $name { $($body)* }
+    };
+    ($(#[$meta:meta])* pub enum $name:ident { $($body:tt)* }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+        #[serde(rename_all = "camelCase")]
+        #[ts(export, export_to = "../web-ui/src/types/")]
+        pub enum $name { $($body)* }
+    };
+}
+
+view! {
+    pub struct RegistryView {
+        pub connected: bool,
+        pub url: Option<String>,
+        pub name: Option<String>,
+        pub api_version: Option<String>,
+        pub error: Option<String>,
+    }
+}
+
+view! {
+    pub struct NodeView {
+        pub id: Uuid,
+        pub label: String,
+        pub description: String,
+        pub hostname: Option<String>,
+        pub href: String,
+        pub api_version: String,
+        pub fault: Option<String>,
+        pub clocks: Vec<ClockView>,
+        pub interfaces: Vec<InterfaceView>,
+    }
+}
+
+view! {
+    pub struct ClockView {
+        pub name: String,
+        /// The PTP grandmaster, `null` for an internal clock.
+        pub grandmaster: Option<String>,
+        pub locked: bool,
+        pub traceable: bool,
+    }
+}
+
+view! {
+    pub struct InterfaceView {
+        pub name: String,
+        pub port_id: String,
+    }
+}
+
+view! {
+    /// Whether the device's connections can be managed.
+    pub enum ControlState {
+        Available,
+        Unreachable,
+        None,
+    }
+}
+
+view! {
+    pub struct DeviceView {
+        pub id: Uuid,
+        pub node_id: Uuid,
+        pub label: String,
+        pub description: String,
+        #[serde(rename = "type")]
+        pub device_type: String,
+        pub api_version: String,
+        pub fault: Option<String>,
+        pub control: ControlState,
+        pub control_error: Option<String>,
+    }
+}
+
+view! {
+    pub struct LegView {
+        pub enabled: bool,
+        pub source_ip: Option<String>,
+        pub destination_ip: Option<String>,
+        pub destination_port: Option<u16>,
+    }
+}
+
+view! {
+    pub struct SenderView {
+        pub id: Uuid,
+        pub device_id: Uuid,
+        pub label: String,
+        pub description: String,
+        pub api_version: String,
+        pub fault: Option<String>,
+        pub transport: String,
+        /// `video`, `audio`, `data` or `mux`
+        pub format: Option<String>,
+        /// What is sent, in short.
+        pub summary: String,
+        pub channels: Vec<String>,
+        /// `null` if not known.
+        pub active: Option<bool>,
+        pub interfaces: Vec<String>,
+        pub legs: Vec<LegView>,
+        /// Why the state could not be read from the device.
+        pub error: Option<String>,
+        /// Refers to `ReceiverView.incompatible`.
+        pub signature: String,
+    }
+}
+
+view! {
+    pub struct ReceiverView {
+        pub id: Uuid,
+        pub device_id: Uuid,
+        pub label: String,
+        pub description: String,
+        pub api_version: String,
+        pub fault: Option<String>,
+        pub transport: String,
+        /// `video`, `audio`, `data` or `mux`
+        pub format: String,
+        /// What is accepted, in short.
+        pub summary: String,
+        /// `null` if not known.
+        pub active: Option<bool>,
+        pub interfaces: Vec<String>,
+        pub legs: Vec<LegView>,
+        /// Why the state could not be read from the device.
+        pub error: Option<String>,
+        /// Why senders with a signature can't be received. All others can be tried.
+        pub incompatible: BTreeMap<String, String>,
+    }
+}
+
+view! {
+    pub enum RouteState {
+        Connected,
+        /// Receives something that is not an NMOS sender the registry knows.
+        External,
+        Pending,
+        /// The device accepted the change, but the registry didn't report it.
+        Unconfirmed,
+        Failed,
+        /// To be restored when the sender is available.
+        Waiting,
+    }
+}
+
+view! {
+    /// The connection of a receiver. There is none if it isn't connected.
+    pub struct RouteView {
+        pub receiver_id: Uuid,
+        /// The sender the receiver is connected to.
+        pub sender_id: Option<Uuid>,
+        /// The sender the receiver is to be connected to, if that's not completed.
+        pub target_id: Option<Uuid>,
+        pub state: RouteState,
+        pub error: Option<String>,
+        /// The sender changed its address since the receiver was connected.
+        pub stale: bool,
+    }
+}
+
+fn rational(value: Rational) -> String {
+    if value.denominator <= 1 {
+        value.numerator.to_string()
+    } else {
+        format!("{:.2}", value.numerator as f64 / value.denominator as f64)
+    }
+}
+
+fn sender_summary(properties: &Properties) -> String {
+    let mut parts = Vec::new();
+    let media_type = properties.media_type.as_deref();
+    parts.extend(media_type.map(|m| m.split_once('/').map_or(m, |(_, name)| name).to_owned()));
+    if let (Some(width), Some(height)) = (properties.frame_width, properties.frame_height) {
+        parts.push(format!("{width}×{height}"));
+    }
+    if let Some(rate) = properties.sample_rate {
+        parts.push(format!(
+            "{} kHz",
+            rate.numerator as f64 / rate.denominator.max(1) as f64 / 1000.0
+        ));
+    } else if let Some(rate) = properties.grain_rate {
+        parts.push(format!("{} fps", rational(rate)));
+    }
+    parts.extend(properties.channels.map(|c| format!("{c} ch")));
+    parts.join(", ")
+}
+
+fn legs(state: Option<&EndpointState>) -> Vec<LegView> {
+    state
+        .iter()
+        .flat_map(|s| &s.legs)
+        .map(|leg| LegView {
+            enabled: leg.enabled,
+            source_ip: leg.source_ip.clone(),
+            destination_ip: leg.destination_ip.clone(),
+            destination_port: leg.destination_port,
+        })
+        .collect()
+}
+
+fn endpoint(model: &Model, id: Uuid) -> (Option<&EndpointState>, Option<&DeviceError>) {
+    match model.endpoints.get(&id).map(|e| &e.state) {
+        Some(Ok(state)) => (Some(state), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    }
+}
+
+fn short_transport(transport: &str) -> String {
+    transport
+        .trim_start_matches("urn:x-nmos:transport:")
+        .to_owned()
+}
+
+fn sender_view(model: &Model, entry: &Entry<Sender>, properties: &Properties) -> SenderView {
+    let sender = &entry.data;
+    let (state, error) = endpoint(model, sender.core.id);
+    let source = model.flow_of(sender).and_then(|f| model.source_of(f));
+    SenderView {
+        id: sender.core.id,
+        device_id: sender.device_id,
+        label: sender.core.label.clone(),
+        description: sender.core.description.clone(),
+        api_version: entry.api_version.to_string(),
+        fault: entry.fault.clone(),
+        transport: short_transport(sender.transport.as_str()),
+        format: properties.format.map(|f| format_name(f).to_owned()),
+        summary: sender_summary(properties),
+        channels: source
+            .and_then(|s| s.channels.as_ref())
+            .map(|channels| channels.iter().map(|c| c.label.clone()).collect())
+            .unwrap_or_default(),
+        active: sender.subscription.active.or(state.map(|s| s.enabled)),
+        interfaces: sender.interface_bindings.clone(),
+        legs: legs(state),
+        error: error.map(|e| e.to_string()),
+        signature: properties.signature(),
+    }
+}
+
+fn receiver_view(
+    model: &Model,
+    entry: &Entry<Receiver>,
+    signatures: &BTreeMap<String, Properties>,
+) -> ReceiverView {
+    let receiver = &entry.data;
+    let (state, error) = endpoint(model, receiver.core.id);
+    let summary = match &receiver.caps.media_types {
+        Some(types) => {
+            let types: Vec<_> = types
+                .iter()
+                .map(|m| {
+                    m.as_str()
+                        .split_once('/')
+                        .map_or(m.as_str(), |(_, name)| name)
+                })
+                .collect();
+            types.join(", ")
+        }
+        None => String::new(),
+    };
+    ReceiverView {
+        id: receiver.core.id,
+        device_id: receiver.device_id,
+        label: receiver.core.label.clone(),
+        description: receiver.core.description.clone(),
+        api_version: entry.api_version.to_string(),
+        fault: entry.fault.clone(),
+        transport: short_transport(receiver.transport.as_str()),
+        format: format_name(receiver.format).to_owned(),
+        summary,
+        active: receiver.subscription.active.or(state.map(|s| s.enabled)),
+        interfaces: receiver.interface_bindings.clone(),
+        legs: legs(state),
+        error: error.map(|e| e.to_string()),
+        incompatible: signatures
+            .iter()
+            .filter_map(
+                |(signature, sender)| match compat::check(sender, receiver) {
+                    Compatibility::Incompatible(reason) => Some((signature.clone(), reason)),
+                    _ => None,
+                },
+            )
+            .collect(),
+    }
+}
+
+fn route_view(model: &Model, receiver: &Receiver) -> Option<RouteView> {
+    let id = receiver.core.id;
+    let sender_id = receiver.connected_to();
+    let operation = model.operations.get(&id);
+    let (state, error) = match operation.map(|o| &o.phase) {
+        Some(Phase::Sending | Phase::Sent) => (RouteState::Pending, None),
+        Some(Phase::Unconfirmed) => (RouteState::Unconfirmed, None),
+        Some(Phase::Failed(e)) => (RouteState::Failed, Some(e.clone())),
+        Some(Phase::WaitingForSender) => (RouteState::Waiting, None),
+        None => match sender_id {
+            Some(sender) if model.senders.contains_key(&sender) => (RouteState::Connected, None),
+            None if receiver.subscription.active != Some(true) => return None,
+            _ => (RouteState::External, None),
+        },
+    };
+    let stale =
+        sender_id.is_some_and(
+            |sender| match (endpoint(model, sender).0, endpoint(model, id).0) {
+                (Some(sender), Some(receiver)) => is_stale(sender, receiver),
+                _ => false,
+            },
+        );
+    Some(RouteView {
+        receiver_id: id,
+        sender_id,
+        target_id: operation.and_then(|o| o.target),
+        state,
+        error,
+        // an inactive sender doesn't necessarily know its address
+        stale: stale && !sender_id.is_some_and(|sender| is_inactive(model, sender)),
+    })
+}
+
+type Views = BTreeMap<String, Value>;
+
+fn views(model: &Model) -> Views {
+    let mut views = Views::new();
+    let mut add = |key: String, view: Result<Value, serde_json::Error>| match view {
+        Ok(view) => drop(views.insert(format!("{}/{key}", keys::STATE), view)),
+        Err(e) => error!("Could not serialize {key}: {e}"),
+    };
+
+    let registry = &model.registry;
+    add(
+        "registry".to_owned(),
+        serde_json::to_value(RegistryView {
+            connected: registry.connected,
+            url: registry.url.clone(),
+            name: registry.name.clone(),
+            api_version: registry.api_version.clone(),
+            error: registry.error.clone(),
+        }),
+    );
+
+    for (id, entry) in &model.nodes {
+        let node = &entry.data;
+        let clocks = node.clocks.iter().map(|clock| ClockView {
+            name: clock.name().to_string(),
+            grandmaster: match clock {
+                Clock::Ptp(ptp) => Some(ptp.gmid.to_string()),
+                Clock::Internal(_) => None,
+            },
+            locked: matches!(clock, Clock::Ptp(ptp) if ptp.locked),
+            traceable: matches!(clock, Clock::Ptp(ptp) if ptp.traceable),
+        });
+        let interfaces = node.interfaces.iter().map(|interface| InterfaceView {
+            name: interface.name.clone(),
+            port_id: interface.port_id.clone(),
+        });
+        let view = NodeView {
+            id: *id,
+            label: node.core.label.clone(),
+            description: node.core.description.clone(),
+            hostname: node.hostname.clone(),
+            href: node.href.clone(),
+            api_version: entry.api_version.to_string(),
+            fault: entry.fault.clone(),
+            clocks: clocks.collect(),
+            interfaces: interfaces.collect(),
+        };
+        add(format!("nodes/{id}"), serde_json::to_value(view));
+    }
+
+    // a device is as reachable as its senders and receivers
+    let mut control_errors: BTreeMap<Uuid, &DeviceError> = BTreeMap::new();
+    for (id, endpoint) in &model.endpoints {
+        if let (Err(e @ (DeviceError::Unreachable(_) | DeviceError::NoControl)), Some(device)) =
+            (&endpoint.state, model.device_of(*id))
+        {
+            control_errors.insert(device.core.id, e);
+        }
+    }
+    for (id, entry) in &model.devices {
+        let device = &entry.data;
+        let error = control_errors.get(id);
+        let has_control = device
+            .controls
+            .iter()
+            .any(|c| c.control_type.starts_with("urn:x-nmos:control:sr-ctrl/"));
+        let view = DeviceView {
+            id: *id,
+            node_id: device.node_id,
+            label: device.core.label.clone(),
+            description: device.core.description.clone(),
+            device_type: device
+                .device_type
+                .trim_start_matches("urn:x-nmos:device:")
+                .to_owned(),
+            api_version: entry.api_version.to_string(),
+            fault: entry.fault.clone(),
+            control: match error {
+                Some(DeviceError::Unreachable(_)) => ControlState::Unreachable,
+                _ if has_control => ControlState::Available,
+                _ => ControlState::None,
+            },
+            control_error: error.map(|e| e.to_string()),
+        };
+        add(format!("devices/{id}"), serde_json::to_value(view));
+    }
+
+    let mut signatures = BTreeMap::new();
+    for (id, entry) in &model.senders {
+        let properties = Properties::of(&entry.data, model);
+        let view = sender_view(model, entry, &properties);
+        add(format!("senders/{id}"), serde_json::to_value(view));
+        signatures.insert(properties.signature(), properties);
+    }
+    for (id, entry) in &model.receivers {
+        let view = receiver_view(model, entry, &signatures);
+        add(format!("receivers/{id}"), serde_json::to_value(view));
+        if let Some(route) = route_view(model, &entry.data) {
+            add(format!("routes/{id}"), serde_json::to_value(route));
+        }
+    }
+    views
+}
+
+pub async fn run(subsys: Subsystem, model: SharedModel, wb: Worterbuch) {
+    let mut changes = model.subscribe();
+    let mut published = Views::new();
+    loop {
+        changes.borrow_and_update();
+        let current = views(&model.read());
+        for (key, view) in &current {
+            if published.get(key) != Some(view)
+                && let Err(e) = wb.set_generic(key.clone(), view.clone()).await
+            {
+                error!("Could not publish {key}: {e}");
+            }
+        }
+        for key in published.keys().filter(|key| !current.contains_key(*key)) {
+            if let Err(e) = wb.delete_generic(key.clone()).await {
+                error!("Could not remove {key}: {e}");
+            }
+        }
+        published = current;
+        select! {
+            changed = changes.changed() => if changed.is_err() { break },
+            _ = subsys.shutdown_requested() => break,
+        }
+        sleep(DEBOUNCE).await;
+    }
+}

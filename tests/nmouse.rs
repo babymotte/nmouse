@@ -1,0 +1,455 @@
+mod common;
+
+use axum::http::StatusCode;
+use common::{FakeDevice, FakeRegistry, Nmouse, tungstenite_text, version};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::sleep;
+use uuid::Uuid;
+
+const NO_CONTENT: StatusCode = StatusCode::NO_CONTENT;
+
+fn sender_v1_1(id: Uuid) -> Value {
+    json!({
+        "id": id, "version": version(), "label": "old", "description": "", "tags": {},
+        "device_id": Uuid::nil(), "flow_id": null, "manifest_href": "http://127.0.0.1:1/sdp",
+        "transport": "urn:x-nmos:transport:rtp.mcast"
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resources_follow_the_registry() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let first = FakeDevice::start(&registry, "first").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&first).await;
+    let sender = nmouse
+        .get(&format!("state/senders/{}", first.sender))
+        .unwrap();
+    assert_eq!(sender["summary"], "L24, 48 kHz, 2 ch");
+    assert_eq!(sender["channels"], json!(["L", "R"]));
+    assert_eq!(sender["legs"][0]["destinationIp"], "239.0.0.1");
+    assert_eq!(nmouse.get("state/registry").unwrap()["connected"], true);
+
+    // added, changed and removed while connected
+    let second = FakeDevice::start(&registry, "second").await;
+    nmouse.wait_for_device(&second).await;
+    let mut device = registry.get("devices", second.device);
+    device["label"] = json!("renamed");
+    registry.put("devices", device);
+    let key = format!("state/devices/{}", second.device);
+    nmouse
+        .wait_for(&key, |d| d.unwrap()["label"] == "renamed")
+        .await;
+    registry.remove("devices", second.device);
+    nmouse.wait_for(&key, |d| d.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missed_changes_are_found_after_reconnecting() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let first = FakeDevice::start(&registry, "first").await;
+    let second = FakeDevice::start(&registry, "second").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&first).await;
+    nmouse.wait_for_device(&second).await;
+
+    // the last one of its type, for which the registry doesn't send anything at all
+    for device in [&first, &second] {
+        registry.remove_silently("receivers", device.receiver);
+    }
+    registry.remove_silently("senders", first.sender);
+    let mut device = registry.get("devices", first.device);
+    device["label"] = json!("renamed");
+    registry.put_silently("devices", device);
+    registry.drop_connections();
+
+    for key in [
+        format!("receivers/{}", first.receiver),
+        format!("receivers/{}", second.receiver),
+        format!("senders/{}", first.sender),
+    ] {
+        nmouse
+            .wait_for(&format!("state/{key}"), |r| r.is_none())
+            .await;
+    }
+    let key = format!("state/devices/{}", first.device);
+    nmouse
+        .wait_for(&key, |d| d.unwrap()["label"] == "renamed")
+        .await;
+    assert!(
+        nmouse
+            .get(&format!("state/senders/{}", second.sender))
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn last_known_state_stays_while_the_registry_is_gone() {
+    let (registry, task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&device).await;
+    task.abort();
+    registry.drop_connections();
+    let status = nmouse
+        .wait_for("state/registry", |r| r.unwrap()["connected"] == false)
+        .await
+        .unwrap();
+    assert!(status["error"].is_string());
+    assert!(
+        nmouse
+            .get(&format!("state/devices/{}", device.device))
+            .is_some()
+    );
+}
+
+/// Both in the initial state and in changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_and_faulty_resources_do_not_affect_others() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    let ids: Vec<Uuid> = (0..8).map(|_| Uuid::new_v4()).collect();
+    let put_all = |ids: &[Uuid]| {
+        registry.put("senders", sender_v1_1(ids[0]));
+        let mut faulty = registry.get("senders", device.sender);
+        faulty["id"] = json!(ids[1]);
+        faulty["subscription"] = json!({ "active": "yes" });
+        registry.put("senders", faulty);
+        let mut broken = sender_v1_1(ids[2]);
+        broken["device_id"] = json!(17);
+        registry.put("senders", broken);
+        registry.put("senders", sender_v1_1(ids[3]));
+    };
+    put_all(&ids[..4]);
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&device).await;
+    put_all(&ids[4..]);
+    for ids in ids.chunks(4) {
+        let sender = async |id: Uuid| {
+            let key = format!("state/senders/{id}");
+            nmouse.wait_for(&key, |s| s.is_some()).await.unwrap()
+        };
+        let old = sender(ids[0]).await;
+        assert_eq!(
+            (&old["apiVersion"], &old["fault"]),
+            (&json!("v1.1"), &Value::Null)
+        );
+        let faulty = sender(ids[1]).await;
+        assert!(faulty["fault"].as_str().unwrap().contains("subscription"));
+        sender(ids[3]).await;
+        assert!(nmouse.get(&format!("state/senders/{}", ids[2])).is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registry_without_downgrade_queries_works() {
+    let (registry, _task) = FakeRegistry::with(false).await;
+    let device = FakeDevice::start(&registry, "device").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&device).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receivers_are_connected_and_disconnected() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let tx = FakeDevice::start(&registry, "tx").await;
+    let rx = FakeDevice::start(&registry, "rx").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&tx).await;
+    nmouse.wait_for_device(&rx).await;
+
+    let (status, body) = nmouse.connect(tx.sender, rx.receiver, None).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    let route = nmouse.wait_for_route(rx.receiver, "connected").await;
+    assert_eq!(route["senderId"], json!(tx.sender));
+    let (kind, patch) = rx.patches().pop().unwrap();
+    assert_eq!(kind, "receivers");
+    assert_eq!(patch["sender_id"], json!(tx.sender));
+    assert_eq!(patch["activation"]["mode"], "activate_immediate");
+    assert_eq!(patch["transport_file"]["type"], "application/sdp");
+    assert_eq!(
+        patch["transport_params"],
+        json!([{ "rtp_enabled": true }, { "rtp_enabled": false }])
+    );
+
+    // the sender moves to another address, which the receiver doesn't know about
+    let (status, body) = nmouse
+        .send(
+            nmouse
+                .http
+                .patch(nmouse.url(&format!("senders/{}", tx.sender)))
+                .json(
+                    &json!({ "legs": [{ "destinationIp": "239.1.1.1", "destinationPort": 5010 }] }),
+                ),
+        )
+        .await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    let key = format!("state/routes/{}", rx.receiver);
+    nmouse.wait_for(&key, |r| r.unwrap()["stale"] == true).await;
+    nmouse.connect(tx.sender, rx.receiver, None).await;
+    nmouse
+        .wait_for(&key, |r| r.unwrap()["stale"] == false)
+        .await;
+
+    let url = nmouse.url(&format!("connections/{}", rx.receiver));
+    let (status, _) = nmouse.send(nmouse.http.delete(url)).await;
+    assert_eq!(status, NO_CONTENT);
+    nmouse.wait_for(&key, |r| r.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_by_other_controllers_are_shown() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&device).await;
+    device.activate(
+        device.receiver,
+        json!({ "master_enable": true, "sender_id": device.sender }),
+    );
+    nmouse.wait_for_route(device.receiver, "connected").await;
+    device.activate(device.receiver, json!({ "sender_id": null }));
+    nmouse.wait_for_route(device.receiver, "external").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inactive_senders_are_handled_according_to_the_policy() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&device).await;
+    let sender_key = format!("state/senders/{}", device.sender);
+    let disable = async || {
+        device.activate(device.sender, json!({ "master_enable": false }));
+        nmouse
+            .wait_for(&sender_key, |s| s.unwrap()["active"] == false)
+            .await;
+    };
+
+    disable().await;
+    let (status, body) = nmouse.connect(device.sender, device.receiver, None).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::CONFLICT, &json!("sender_inactive"))
+    );
+    assert!(device.patches().is_empty());
+
+    let (status, body) = nmouse
+        .connect(device.sender, device.receiver, Some(true))
+        .await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    nmouse
+        .wait_for(&sender_key, |s| s.unwrap()["active"] == true)
+        .await;
+    nmouse.wait_for_route(device.receiver, "connected").await;
+
+    disable().await;
+    nmouse
+        .save_settings(json!({ "idleSender": "enable" }))
+        .await;
+    let (status, body) = nmouse.connect(device.sender, device.receiver, None).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    nmouse
+        .wait_for(&sender_key, |s| s.unwrap()["active"] == true)
+        .await;
+
+    disable().await;
+    nmouse.save_settings(json!({ "idleSender": "never" })).await;
+    let (status, body) = nmouse.connect(device.sender, device.receiver, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body["message"].as_str().unwrap().contains("inactive"),
+        "{body}"
+    );
+    assert_eq!(nmouse.get(&sender_key).unwrap()["active"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_are_reported() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let tx = FakeDevice::start(&registry, "tx").await;
+    let rx = FakeDevice::start(&registry, "rx").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&tx).await;
+    nmouse.wait_for_device(&rx).await;
+
+    // violates a constraint, so nothing is sent
+    *rx.state.constraints.lock().unwrap() = json!([{ "rtp_enabled": { "enum": [false] } }]);
+    let (status, body) = nmouse.connect(tx.sender, rx.receiver, None).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("constraint"))
+    );
+    assert!(rx.patches().is_empty());
+    *rx.state.constraints.lock().unwrap() = json!([{ "rtp_enabled": {} }]);
+
+    rx.state.behaviour.lock().unwrap().error = Some("out of cheese".to_owned());
+    let (status, body) = nmouse.connect(tx.sender, rx.receiver, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body["message"].as_str().unwrap().contains("out of cheese"));
+    let route = nmouse.wait_for_route(rx.receiver, "failed").await;
+    assert!(route["error"].as_str().unwrap().contains("out of cheese"));
+
+    // incompatible
+    let mut receiver = registry.get("receivers", rx.receiver);
+    receiver["caps"] = json!({ "media_types": ["audio/L16"] });
+    receiver["version"] = json!(version());
+    registry.put("receivers", receiver);
+    let key = format!("state/receivers/{}", rx.receiver);
+    let receiver = nmouse
+        .wait_for(&key, |r| {
+            !r.unwrap()["incompatible"].as_object().unwrap().is_empty()
+        })
+        .await
+        .unwrap();
+    let sender = nmouse.get(&format!("state/senders/{}", tx.sender)).unwrap();
+    assert!(receiver["incompatible"][sender["signature"].as_str().unwrap()].is_string());
+    let (_, body) = nmouse.connect(tx.sender, rx.receiver, None).await;
+    assert_eq!(body["code"], "incompatible");
+
+    let (status, _) = nmouse.connect(tx.sender, Uuid::new_v4(), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_devices_do_not_block_others() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let slow = FakeDevice::start(&registry, "slow").await;
+    let fast = FakeDevice::start(&registry, "fast").await;
+    slow.state.behaviour.lock().unwrap().delay = Duration::from_secs(60);
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&fast).await;
+    let (status, body) = nmouse.connect(fast.sender, fast.receiver, None).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    let key = format!("state/devices/{}", slow.device);
+    nmouse
+        .wait_for(&key, |d| d.unwrap()["control"] == "unreachable")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_confirmation_is_shown() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    device.state.behaviour.lock().unwrap().silent = true;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&device).await;
+    nmouse.connect(device.sender, device.receiver, None).await;
+    nmouse.wait_for_route(device.receiver, "pending").await;
+    let key = format!("state/routes/{}", device.receiver);
+    let unconfirmed = |r: Option<&Value>| r.is_some_and(|r| r["state"] == "unconfirmed");
+    nmouse
+        .wait_at_most(Duration::from_secs(15), &key, unconfirmed)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_are_only_restored_if_enabled() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&device).await;
+    nmouse.connect(device.sender, device.receiver, None).await;
+    nmouse.wait_for_route(device.receiver, "connected").await;
+
+    let receiver_key = format!("state/receivers/{}", device.receiver);
+    let restart = async || {
+        registry.remove("receivers", device.receiver);
+        nmouse.wait_for(&receiver_key, |r| r.is_none()).await;
+        device.reset_receiver();
+        device.register_receiver();
+        nmouse.wait_for(&receiver_key, |r| r.is_some()).await;
+    };
+    let before = device.patches().len();
+    restart().await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(device.patches().len(), before);
+    assert_eq!(
+        nmouse.get(&format!("state/routes/{}", device.receiver)),
+        None
+    );
+
+    nmouse.save_settings(json!({ "restoreRoutes": true })).await;
+    nmouse.connect(device.sender, device.receiver, None).await;
+    nmouse.wait_for_route(device.receiver, "connected").await;
+    let route_key = format!("config/routes/{}", device.receiver);
+    nmouse
+        .wait_for(&route_key, |r| r == Some(&json!(device.sender)))
+        .await;
+    restart().await;
+    nmouse.wait_for_route(device.receiver, "connected").await;
+
+    // the receiver restarts while nmouse isn't running and only comes back later
+    let data_dir = nmouse.stop().await;
+    registry.remove("receivers", device.receiver);
+    device.reset_receiver();
+    let nmouse = Nmouse::start_in(&registry, data_dir.clone()).await;
+    nmouse
+        .wait_for("state/registry", |r| {
+            r.is_some_and(|r| r["connected"] == true)
+        })
+        .await;
+    assert_eq!(
+        nmouse.get("config/settings").unwrap()["restoreRoutes"],
+        true
+    );
+    device.register_receiver();
+    nmouse.wait_for_route(device.receiver, "connected").await;
+    nmouse.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browsers_can_not_write() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let nmouse = Nmouse::start(&registry).await;
+    let token = nmouse.token().await;
+    nmouse.wait_for("config/settings", |s| s.is_some()).await;
+
+    let set = |key: &str| json!({ "set": { "transactionId": 1, "key": key, "value": "hacked" } });
+    let delete = json!({ "delete": { "transactionId": 1, "key": "nmouse/config/settings" } });
+    let read_other = json!({ "pGet": { "transactionId": 1, "requestPattern": "#" } });
+    for token in [None, Some(token.as_str())] {
+        for request in [
+            &set("nmouse/config/settings"),
+            &set("other"),
+            &delete,
+            &read_other,
+        ] {
+            let mut socket = nmouse.socket(token).await;
+            socket.send(tungstenite_text(request)).await.unwrap();
+            // either an error or a closed connection
+            if let Some(Ok(response)) = socket.next().await
+                && let Ok(text) = response.to_text()
+                && !text.is_empty()
+            {
+                assert!(text.contains("\"err\""), "{request}: {text}");
+            }
+        }
+    }
+    for token in [None, Some(token.as_str())] {
+        let mut requests = vec![
+            nmouse
+                .http
+                .post(nmouse.url("set/nmouse/config/settings"))
+                .json(&json!("hacked")),
+            nmouse
+                .http
+                .delete(nmouse.url("delete/nmouse/config/settings")),
+            nmouse.http.delete(nmouse.url("pdelete/nmouse/%23")),
+            nmouse.http.post(nmouse.url("import")).json(&json!({})),
+            nmouse.http.get(nmouse.url("export")),
+        ];
+        for request in requests.drain(..) {
+            let request = match token {
+                Some(token) => request.bearer_auth(token),
+                None => request,
+            };
+            let response = request.send().await.unwrap();
+            assert!(!response.status().is_success(), "{response:?}");
+        }
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(nmouse.get("config/settings").unwrap()["idleSender"], "ask");
+}

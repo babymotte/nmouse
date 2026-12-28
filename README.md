@@ -1,0 +1,64 @@
+# nmouse
+
+A routing controller for [NMOS](https://specs.amwa.tv/nmos/) devices with a web UI. It shows the
+senders and receivers in an NMOS registry as a matrix and connects them with a click. Changes made
+elsewhere, for example by other controllers, show up without reloading the page.
+
+nmouse needs an NMOS registry (IS-04 Query API). Devices are controlled via IS-05.
+
+> **There is no login.** Everyone who can reach the web UI can change connections.
+
+## Running
+
+With Docker:
+
+```sh
+docker build -t nmouse .
+docker run --network host -v nmouse-data:/data nmouse
+```
+
+Host networking lets nmouse find the registry via mDNS. It isn't needed if the registry is found via
+unicast DNS-SD or configured.
+
+From source, with Rust and Node.js installed:
+
+```sh
+(cd web-ui && npm ci && npm run build)
+cargo run --release
+```
+
+Then open <http://localhost:8080>.
+
+nmouse has to be able to reach the devices, not just the registry.
+
+## Configuration
+
+| Option | Environment variable | Default | |
+|---|---|---|---|
+| `--bind-address` | `NMOUSE_BIND_ADDRESS` | `0.0.0.0` | address of the web UI |
+| `--port` | `NMOUSE_PORT` | `8080` | port of the web UI |
+| `--data-dir` | `NMOUSE_DATA_DIR` | `./data` | where preferences are stored |
+| `--registry-url` | `NMOUSE_REGISTRY_URL` | discovered | e.g. `http://registry:80` |
+| `--dns-sd-domain` | `NMOUSE_DNS_SD_DOMAIN` | DNS search domains | where to look for a registry via unicast DNS-SD |
+
+`RUST_LOG` changes what is logged, e.g. `RUST_LOG=nmouse=debug`.
+
+What happens when connecting to an inactive sender, whether lost connections are restored, and the
+registry can be changed in the preferences of the web UI.
+
+## Limits
+
+- Only RTP multicast can be routed. Other senders and receivers are listed.
+- Channel mapping (IS-08), scheduled activations and authorization (IS-10) are not supported.
+- A device that disappears without unregistering stays listed until the registry drops it.
+
+## Development
+
+- `cargo run --example demo` starts nmouse with simulated devices.
+- `NMOUSE_BACKEND=127.0.0.1:8080 npm run dev` in `web-ui` serves the web UI with hot reloading.
+- `./check.sh` runs all checks.
+- The types in `web-ui/src/types` are generated from the Rust ones by `cargo test`.
+
+## License
+
+[AGPL-3.0-or-later](LICENSE)

@@ -1,6 +1,7 @@
 //! Connects receivers to senders and disconnects them.
 
 use super::{
+    Locks,
     client::{ConnectionClient, DeviceError},
     compat::{self, Compatibility, Properties},
 };
@@ -13,12 +14,7 @@ use nmos_rs::is_05::v1_1::{
     TransportParams, Violation,
 };
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    net::Ipv4Addr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashSet, net::Ipv4Addr, time::Duration};
 use thiserror::Error;
 use tokio::{sync::watch, time::sleep};
 use tracing::{info, warn};
@@ -112,8 +108,7 @@ pub struct Router {
     model: SharedModel,
     client: ConnectionClient,
     settings: watch::Receiver<Settings>,
-    /// Changes of the same sender or receiver are made one after the other.
-    locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    locks: Locks,
 }
 
 fn device_of(model: &Model, endpoint: Uuid) -> Result<Device, RouteError> {
@@ -133,17 +128,8 @@ impl Router {
             model,
             client,
             settings,
-            locks: Arc::default(),
+            locks: Locks::default(),
         }
-    }
-
-    fn lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks
-            .lock()
-            .expect("lock is never poisoned")
-            .entry(id)
-            .or_default()
-            .clone()
     }
 
     fn sender(&self, id: Uuid) -> Result<(Sender, Device), RouteError> {
@@ -249,7 +235,7 @@ impl Router {
         target: Option<Uuid>,
         change: impl Future<Output = Result<(), RouteError>>,
     ) -> Result<(), RouteError> {
-        let lock = self.lock(receiver);
+        let lock = self.locks.get(receiver);
         let _guard = lock.lock().await;
         self.model.notify(Change::RouteRequested(receiver, target));
         let operation = RouteOperation::new(target, Phase::Sending);
@@ -358,7 +344,7 @@ impl Router {
         active: Option<bool>,
         legs: &[LegChange],
     ) -> Result<(), RouteError> {
-        let lock = self.lock(id);
+        let lock = self.locks.get(id);
         let _guard = lock.lock().await;
         let (sender, device) = self.sender(id)?;
         if let Some(reason) = compat::unsupported(&sender.transport)

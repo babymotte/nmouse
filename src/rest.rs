@@ -4,6 +4,7 @@ use crate::{
     auth::Tokens,
     connection::{
         client::DeviceError,
+        mapping::Mapper,
         route::{LegChange, RouteError, Router},
     },
     model::{Kind, SharedModel},
@@ -16,6 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
+use nmos_rs::is_08::v1_0::{MapEntries, MapEntry};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,6 +29,7 @@ use uuid::Uuid;
 pub struct Api {
     pub model: SharedModel,
     pub router: Router,
+    pub mapper: Mapper,
     pub settings: SettingsStore,
     pub tokens: Tokens,
 }
@@ -121,6 +124,32 @@ pub struct LegRequest {
     destination_port: Option<u16>,
 }
 
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../web-ui/src/types/")]
+pub struct MappingRequest {
+    /// Other channels stay as they are.
+    changes: Vec<ChannelChange>,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../web-ui/src/types/")]
+pub struct ChannelChange {
+    output: String,
+    channel: u32,
+    /// What the channel is to get, `null` for nothing.
+    source: Option<ChannelSource>,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../web-ui/src/types/")]
+pub struct ChannelSource {
+    input: String,
+    channel: u32,
+}
+
 /// The web UI. `build.rs` makes sure that the folder exists.
 #[derive(RustEmbed)]
 #[folder = "web-ui/dist"]
@@ -132,6 +161,11 @@ pub fn routes(api: Api) -> HttpRouter {
         .route("/api/v1/connections", post(connect))
         .route("/api/v1/connections/{receiver}", delete(disconnect))
         .route("/api/v1/senders/{id}", patch(change_sender))
+        .route("/api/v1/devices/{id}/mapping", post(change_mapping))
+        .route(
+            "/api/v1/devices/{id}/mapping/refresh",
+            post(refresh_mapping),
+        )
         .route("/api/v1/settings", put(save_settings))
         .route("/api/v1/resources/{kind}/{id}", get(resource))
         .fallback(get(asset))
@@ -185,6 +219,27 @@ async fn change_sender(
         })
         .collect();
     finish(async move { api.router.change_sender(id, request.active, &legs).await }).await
+}
+
+async fn change_mapping(
+    State(api): State<Api>,
+    Path(device): Path<Uuid>,
+    Json(request): Json<MappingRequest>,
+) -> Result<StatusCode> {
+    let mut changes = MapEntries::new();
+    for change in request.changes {
+        let entry = match change.source {
+            Some(source) => MapEntry::routed(source.input, source.channel),
+            None => MapEntry::unrouted(),
+        };
+        let channels = changes.entry(change.output).or_default();
+        channels.insert(change.channel, entry);
+    }
+    finish(async move { api.mapper.change(device, changes).await }).await
+}
+
+async fn refresh_mapping(State(api): State<Api>, Path(device): Path<Uuid>) -> Result<StatusCode> {
+    finish(async move { api.mapper.refresh(device).await }).await
 }
 
 async fn finish(

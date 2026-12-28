@@ -2,9 +2,10 @@
 
 use crate::{
     connection::{
-        client::DeviceError,
+        client::{Api, DeviceError},
         compat::{self, Compatibility, Properties, format_name},
         endpoint::{EndpointState, is_stale},
+        mapping::Mapping,
         route::{Phase, is_inactive},
     },
     keys,
@@ -14,10 +15,14 @@ use nmos_rs::{
     bcp_002_01::v1_0::{GroupHint, GroupId, GroupScope},
     common::{Rational, TaiTimestamp},
     is_04::v1_3::Clock,
+    is_08::v1_0::{Input, Output, Parent},
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 use tokio::{select, time::sleep};
 use tosub::Subsystem;
 use tracing::error;
@@ -52,6 +57,58 @@ view! {
         pub name: Option<String>,
         pub api_version: Option<String>,
         pub error: Option<String>,
+    }
+}
+
+view! {
+    /// The channel mapping of a device.
+    pub struct MappingView {
+        pub device_id: Uuid,
+        /// Why the mapping is not known.
+        pub error: Option<String>,
+        pub inputs: Vec<InputView>,
+        pub outputs: Vec<OutputView>,
+    }
+}
+
+view! {
+    pub struct InputView {
+        pub id: String,
+        pub name: String,
+        pub description: String,
+        /// The receiver the channels come from.
+        pub receiver_id: Option<Uuid>,
+        /// The labels of the channels.
+        pub channels: Vec<String>,
+        /// Whether the channels can be mapped in any order.
+        pub reordering: bool,
+        /// The channels can only be mapped in blocks of this size.
+        pub block_size: u32,
+    }
+}
+
+view! {
+    pub struct OutputView {
+        pub id: String,
+        pub name: String,
+        pub description: String,
+        /// The senders the channels go to.
+        pub sender_ids: Vec<Uuid>,
+        /// The labels of the channels.
+        pub channels: Vec<String>,
+        /// The inputs that can be mapped to the output, `null` if there are no restrictions.
+        pub routable_inputs: Option<Vec<String>>,
+        /// Whether channels may have no input.
+        pub unroutable: bool,
+        /// What each channel gets.
+        pub map: Vec<Option<InputChannelView>>,
+    }
+}
+
+view! {
+    pub struct InputChannelView {
+        pub input: String,
+        pub channel: u32,
     }
 }
 
@@ -453,7 +510,7 @@ fn views(model: &Model) -> Views {
     // a device is as reachable as its senders and receivers
     let mut control_errors: BTreeMap<Uuid, &DeviceError> = BTreeMap::new();
     for (id, endpoint) in &model.endpoints {
-        if let (Err(e @ (DeviceError::Unreachable(_) | DeviceError::NoControl)), Some(device)) =
+        if let (Err(e @ (DeviceError::Unreachable(_) | DeviceError::NoControl(_))), Some(device)) =
             (&endpoint.state, model.device_of(*id))
         {
             control_errors.insert(device.core.id, e);
@@ -462,10 +519,6 @@ fn views(model: &Model) -> Views {
     for (id, entry) in &model.devices {
         let device = &entry.data;
         let error = control_errors.get(id);
-        let has_control = device
-            .controls
-            .iter()
-            .any(|c| c.control_type.starts_with("urn:x-nmos:control:sr-ctrl/"));
         let view = DeviceView {
             id: *id,
             node_id: device.node_id,
@@ -479,12 +532,32 @@ fn views(model: &Model) -> Views {
             fault: entry.fault.clone(),
             control: match error {
                 Some(DeviceError::Unreachable(_)) => ControlState::Unreachable,
-                _ if has_control => ControlState::Available,
+                _ if Api::Connection.is_offered_by(device) => ControlState::Available,
                 _ => ControlState::None,
             },
             control_error: error.map(|e| e.to_string()),
         };
         add(format!("devices/{id}"), serde_json::to_value(view));
+    }
+
+    let mut senders_by_source: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    if !model.mappings.is_empty() {
+        for (id, entry) in &model.senders {
+            if let Some(flow) = model.flow_of(&entry.data) {
+                let senders = senders_by_source.entry(flow.source_id).or_default();
+                senders.push(*id);
+            }
+        }
+        for senders in senders_by_source.values_mut() {
+            senders.sort();
+        }
+    }
+    for (id, mapping) in &model.mappings {
+        let device = model.devices.get(id);
+        if device.is_some_and(|e| Api::ChannelMapping.is_offered_by(&e.data)) {
+            let view = mapping_view(*id, mapping, &senders_by_source);
+            add(format!("mappings/{id}"), serde_json::to_value(view));
+        }
     }
 
     let mut signatures = BTreeMap::new();
@@ -502,6 +575,67 @@ fn views(model: &Model) -> Views {
         }
     }
     views
+}
+
+fn mapping_view(
+    device_id: Uuid,
+    mapping: &Mapping,
+    senders_by_source: &HashMap<Uuid, Vec<Uuid>>,
+) -> MappingView {
+    let state = match &mapping.state {
+        Ok(state) => state,
+        Err(e) => {
+            return MappingView {
+                device_id,
+                error: Some(e.to_string()),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            };
+        }
+    };
+    let name = |name: &str, id: &str| if name.is_empty() { id } else { name }.to_owned();
+    let input = |(id, input): (&String, &Input)| InputView {
+        id: id.clone(),
+        name: name(&input.properties.name, id),
+        description: input.properties.description.clone(),
+        receiver_id: match input.parent {
+            Parent::Receiver(id) => Some(id),
+            _ => None,
+        },
+        channels: input.channels.iter().map(|c| c.label.clone()).collect(),
+        reordering: input.caps.reordering,
+        block_size: input.caps.block_size.get(),
+    };
+    let output = |(id, output): (&String, &Output)| {
+        let map = state.map.get(id);
+        let source = |channel: u32| {
+            let source = map?.get(&channel)?.source.as_ref()?;
+            Some(InputChannelView {
+                input: source.input.clone(),
+                channel: source.channel_index,
+            })
+        };
+        let routable = output.caps.routable_inputs.as_ref();
+        OutputView {
+            id: id.clone(),
+            name: name(&output.properties.name, id),
+            description: output.properties.description.clone(),
+            sender_ids: output
+                .source_id
+                .and_then(|source| senders_by_source.get(&source).cloned())
+                .unwrap_or_default(),
+            channels: output.channels.iter().map(|c| c.label.clone()).collect(),
+            routable_inputs: routable.map(|ids| ids.iter().flatten().cloned().collect()),
+            unroutable: routable.is_none_or(|ids| ids.contains(&None)),
+            map: (0..output.channels.len() as u32).map(source).collect(),
+        }
+    };
+    MappingView {
+        device_id,
+        error: None,
+        inputs: state.io.inputs.iter().map(input).collect(),
+        outputs: state.io.outputs.iter().map(output).collect(),
+    }
 }
 
 pub async fn run(subsys: Subsystem, model: SharedModel, wb: Worterbuch) {

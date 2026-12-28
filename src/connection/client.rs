@@ -1,14 +1,16 @@
-//! An IS-05 client.
+//! A client for the APIs of devices: IS-05 and IS-08.
 
 use crate::model::{Device, Kind};
 use nmos_rs::{
     common::{ApiVersion, ErrorResponse},
     is_05::v1_1::{Constraints, Receiver, ReceiverPatch, Sender, SenderPatch},
+    is_08::v1_0::{ActiveMap, Io, MapActivationRequest},
 };
 use reqwest::{Client, Method, StatusCode, header};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::HashMap,
+    fmt,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -21,12 +23,42 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Some devices can't handle many requests at a time.
 const REQUESTS_PER_DEVICE: usize = 4;
-const CONTROL_TYPE: &str = "urn:x-nmos:control:sr-ctrl/";
+
+/// An API of a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Api {
+    /// IS-05
+    Connection,
+    /// IS-08
+    ChannelMapping,
+}
+
+impl Api {
+    fn control_type(self) -> &'static str {
+        match self {
+            Self::Connection => "urn:x-nmos:control:sr-ctrl/",
+            Self::ChannelMapping => "urn:x-nmos:control:cm-ctrl/",
+        }
+    }
+
+    pub fn is_offered_by(self, device: &Device) -> bool {
+        !self.urls(device).is_empty()
+    }
+}
+
+impl fmt::Display for Api {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Connection => "IS-05 Connection API",
+            Self::ChannelMapping => "IS-08 Channel Mapping API",
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DeviceError {
-    #[error("The device can't be controlled, it has no IS-05 Connection API.")]
-    NoControl,
+    #[error("The device can't be controlled, it has no {0}.")]
+    NoControl(Api),
     #[error("The device can't be reached: {0}")]
     Unreachable(String),
     #[error("The device rejected the request ({status}): {message}")]
@@ -55,44 +87,46 @@ pub struct ConnectionClient {
 #[derive(Clone)]
 struct DeviceState {
     limit: Arc<Semaphore>,
-    /// The URL that worked last.
-    working: Option<String>,
+    /// The URLs that worked last.
+    working: HashMap<Api, String>,
 }
 
 impl Default for DeviceState {
     fn default() -> Self {
         Self {
             limit: Arc::new(Semaphore::new(REQUESTS_PER_DEVICE)),
-            working: None,
+            working: HashMap::new(),
         }
     }
 }
 
-/// The URLs of a device's Connection API without trailing slash, newest version first. Those that
-/// need authorization come last. They are worth a try because not all devices enforce it, and
-/// otherwise the user gets to see the actual reason.
-fn connection_apis(device: &Device) -> Vec<String> {
-    let mut apis: Vec<(bool, ApiVersion, String)> = device
-        .controls
-        .iter()
-        .filter_map(|control| {
-            let version: ApiVersion = control
-                .control_type
-                .strip_prefix(CONTROL_TYPE)?
-                .parse()
-                .ok()?;
-            (version.major == 1).then(|| {
-                (
-                    control.authorization == Some(true),
-                    version,
-                    control.href.trim_end_matches('/').to_owned(),
-                )
+impl Api {
+    /// The URLs of the API without trailing slash, newest version first. Those that
+    /// need authorization come last. They are worth a try because not all devices enforce it, and
+    /// otherwise the user gets to see the actual reason.
+    fn urls(self, device: &Device) -> Vec<String> {
+        let mut apis: Vec<(bool, ApiVersion, String)> = device
+            .controls
+            .iter()
+            .filter_map(|control| {
+                let version: ApiVersion = control
+                    .control_type
+                    .strip_prefix(self.control_type())?
+                    .parse()
+                    .ok()?;
+                (version.major == 1).then(|| {
+                    (
+                        control.authorization == Some(true),
+                        version,
+                        control.href.trim_end_matches('/').to_owned(),
+                    )
+                })
             })
-        })
-        .collect();
-    // stable, i.e. keeps the device's order within a version
-    apis.sort_by_key(|(protected, version, _)| (*protected, std::cmp::Reverse(*version)));
-    apis.into_iter().map(|(_, _, url)| url).collect()
+            .collect();
+        // stable, i.e. keeps the device's order within a version
+        apis.sort_by_key(|(protected, version, _)| (*protected, std::cmp::Reverse(*version)));
+        apis.into_iter().map(|(_, _, url)| url).collect()
+    }
 }
 
 impl ConnectionClient {
@@ -123,21 +157,22 @@ impl ConnectionClient {
     async fn request(
         &self,
         device: &Device,
+        api: Api,
         method: Method,
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<reqwest::Response, DeviceError> {
-        let mut apis = connection_apis(device);
+        let mut urls = api.urls(device);
         let state = self.device(device.core.id);
-        if let Some(working) = &state.working
-            && let Some(index) = apis.iter().position(|api| api == working)
+        if let Some(working) = state.working.get(&api)
+            && let Some(index) = urls.iter().position(|url| url == working)
         {
-            apis[..=index].rotate_right(1);
+            urls[..=index].rotate_right(1);
         }
         let _permit = state.limit.acquire().await.expect("never closed");
-        let mut error = DeviceError::NoControl;
-        for api in apis {
-            let url = format!("{api}/{path}");
+        let mut error = DeviceError::NoControl(api);
+        for base in urls {
+            let url = format!("{base}/{path}");
             debug!("{method} {url}");
             let mut request = self.http.request(method.clone(), &url);
             if let Some(body) = &body {
@@ -150,7 +185,8 @@ impl ConnectionClient {
                         .expect("lock is never poisoned")
                         .entry(device.core.id)
                         .or_default()
-                        .working = Some(api);
+                        .working
+                        .insert(api, base);
                     return accepted(response).await;
                 }
                 Err(e) => {
@@ -169,9 +205,10 @@ impl ConnectionClient {
     async fn get<T: DeserializeOwned>(
         &self,
         device: &Device,
+        api: Api,
         path: &str,
     ) -> Result<T, DeviceError> {
-        self.request(device, Method::GET, path, None)
+        self.request(device, api, Method::GET, path, None)
             .await?
             .json()
             .await
@@ -184,13 +221,21 @@ impl ConnectionClient {
         id: Uuid,
         what: &str,
     ) -> Result<Sender, DeviceError> {
-        self.get(device, &format!("single/senders/{id}/{what}"))
-            .await
+        self.get(
+            device,
+            Api::Connection,
+            &format!("single/senders/{id}/{what}"),
+        )
+        .await
     }
 
     pub async fn receiver(&self, device: &Device, id: Uuid) -> Result<Receiver, DeviceError> {
-        self.get(device, &format!("single/receivers/{id}/active"))
-            .await
+        self.get(
+            device,
+            Api::Connection,
+            &format!("single/receivers/{id}/active"),
+        )
+        .await
     }
 
     pub async fn constraints(
@@ -199,8 +244,12 @@ impl ConnectionClient {
         kind: Kind,
         id: Uuid,
     ) -> Result<Constraints, DeviceError> {
-        self.get(device, &format!("single/{}/{id}/constraints", kind.path()))
-            .await
+        self.get(
+            device,
+            Api::Connection,
+            &format!("single/{}/{id}/constraints", kind.path()),
+        )
+        .await
     }
 
     async fn patch(
@@ -213,6 +262,7 @@ impl ConnectionClient {
         let body = serde_json::to_value(patch).map_err(|e| DeviceError::Invalid(e.to_string()))?;
         self.request(
             device,
+            Api::Connection,
             Method::PATCH,
             &format!("single/{}/{id}/staged", kind.path()),
             Some(body),
@@ -239,6 +289,27 @@ impl ConnectionClient {
         self.patch(device, Kind::Receiver, id, patch).await
     }
 
+    /// The inputs and outputs and how they are mapped.
+    pub async fn mapping(&self, device: &Device) -> Result<(Io, ActiveMap), DeviceError> {
+        tokio::try_join!(
+            self.get(device, Api::ChannelMapping, "io"),
+            self.get(device, Api::ChannelMapping, "map/active"),
+        )
+    }
+
+    pub async fn change_mapping(
+        &self,
+        device: &Device,
+        request: &MapActivationRequest,
+    ) -> Result<(), DeviceError> {
+        let body =
+            serde_json::to_value(request).map_err(|e| DeviceError::Invalid(e.to_string()))?;
+        let api = Api::ChannelMapping;
+        self.request(device, api, Method::POST, "map/activations", Some(body))
+            .await
+            .map(|_| ())
+    }
+
     /// The transport file of a sender and its media type.
     pub async fn transport_file(
         &self,
@@ -247,7 +318,10 @@ impl ConnectionClient {
         manifest_href: Option<&str>,
     ) -> Result<(String, String), DeviceError> {
         let path = format!("single/senders/{sender}/transportfile");
-        let response = match self.request(device, Method::GET, &path, None).await {
+        let response = match self
+            .request(device, Api::Connection, Method::GET, &path, None)
+            .await
+        {
             Ok(response) => response,
             Err(e) => {
                 // the URL IS-04 has, it also works for devices without IS-05
@@ -325,7 +399,7 @@ mod test {
         }))
         .unwrap();
         assert_eq!(
-            connection_apis(&device),
+            Api::Connection.urls(&device),
             [
                 "http://a/v1.1",
                 "http://b/v1.1",
@@ -333,5 +407,6 @@ mod test {
                 "http://c"
             ]
         );
+        assert_eq!(Api::ChannelMapping.urls(&device), ["http://e"]);
     }
 }

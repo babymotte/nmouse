@@ -72,6 +72,7 @@ pub struct Control {
 pub struct Source {
     #[serde(flatten)]
     pub core: Core,
+    pub device_id: Uuid,
     pub clock_name: Option<String>,
     pub channels: Option<Vec<Channel>>,
 }

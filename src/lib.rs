@@ -13,7 +13,13 @@ pub mod settings;
 use crate::{
     auth::Tokens,
     config::Config,
-    connection::{client::ConnectionClient, route::Router},
+    connection::{
+        client::ConnectionClient,
+        endpoint::EndpointReader,
+        mapping::{Mapper, MappingReader},
+        reader,
+        route::Router,
+    },
     model::SharedModel,
     registry::discovery::RegistrySettings,
     settings::{Settings, SettingsStore},
@@ -78,6 +84,7 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
     let settings = SettingsStore::load(wb.clone()).await;
     let (model, changes) = SharedModel::new();
     let router = Router::new(model.clone(), client.clone(), settings.subscribe());
+    let mapper = Mapper::new(model.clone(), client.clone());
 
     macro_rules! spawn {
         ($name:literal, $run:expr) => {
@@ -123,8 +130,12 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
         ));
     }
     {
-        let model = model.clone();
-        spawn!("endpoints", |s| connection::endpoint::run(s, model, client));
+        let (model, reader) = (model.clone(), EndpointReader(client.clone()));
+        spawn!("endpoints", |s| reader::run(s, model, reader));
+    }
+    {
+        let (model, reader) = (model.clone(), MappingReader(client));
+        spawn!("mappings", |s| reader::run(s, model, reader));
     }
     {
         let model = model.clone();
@@ -154,6 +165,7 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
     .merge(rest::routes(rest::Api {
         model,
         router,
+        mapper,
         settings,
         tokens,
     }));

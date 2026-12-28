@@ -5,7 +5,7 @@ use super::{
     parse::{Kind, Resource, id_of, parse},
     resources::{Device, Flow, Node, Receiver, Sender, Source},
 };
-use crate::connection::{endpoint::Endpoint, route::RouteOperation};
+use crate::connection::{endpoint::Endpoint, mapping::Mapping, route::RouteOperation};
 use nmos_rs::common::ApiVersion;
 use serde_json::Value;
 use std::{
@@ -70,6 +70,8 @@ pub struct Model {
     pub receivers: Entries<Receiver>,
     /// The IS-05 state of senders and receivers.
     pub endpoints: HashMap<Uuid, Endpoint>,
+    /// The channel mappings by device, only of those with IS-08.
+    pub mappings: HashMap<Uuid, Mapping>,
     /// Ongoing and failed changes of routes by receiver.
     pub operations: BTreeMap<Uuid, RouteOperation>,
 }
@@ -148,7 +150,10 @@ impl Model {
     fn remove(&mut self, kind: Kind, id: Uuid) -> bool {
         match kind {
             Kind::Node => self.nodes.remove(&id).is_some(),
-            Kind::Device => self.devices.remove(&id).is_some(),
+            Kind::Device => {
+                self.mappings.remove(&id);
+                self.devices.remove(&id).is_some()
+            }
             Kind::Source => self.sources.remove(&id).is_some(),
             Kind::Flow => self.flows.remove(&id).is_some(),
             Kind::Sender => {

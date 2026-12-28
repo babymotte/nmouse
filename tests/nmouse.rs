@@ -542,3 +542,132 @@ async fn browsers_can_not_write() {
     sleep(Duration::from_millis(200)).await;
     assert_eq!(nmouse.get("config/settings").unwrap()["idleSender"], "ask");
 }
+
+/// The published output with this ID.
+fn output<'a>(mapping: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    let mut outputs = mapping?["outputs"].as_array()?.iter();
+    outputs.find(|output| output["id"] == id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_are_mapped() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    device.add_mapping(8);
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&device).await;
+    let key = format!("state/mappings/{}", device.device);
+    let mapping = nmouse
+        .wait_for(&key, |m| {
+            output(m, "tx").is_some_and(|o| o["senderIds"] == json!([device.sender]))
+        })
+        .await
+        .unwrap();
+    let tx = output(Some(&mapping), "tx").unwrap();
+    assert_eq!(tx["map"], json!([null, null]));
+    assert_eq!(tx["routableInputs"], json!(["mics"]));
+    assert_eq!(tx["unroutable"], true);
+    let inputs = mapping["inputs"].as_array().unwrap();
+    let rx = inputs.iter().find(|i| i["id"] == "rx").unwrap();
+    assert_eq!(rx["receiverId"], json!(device.receiver));
+    assert_eq!(rx["channels"], json!(["Left", "Right"]));
+
+    // only what changes is sent
+    let source = |input: &str, channel: u32| json!({ "input": input, "channel": channel });
+    let changes = json!([
+        { "output": "tx", "channel": 0, "source": source("mics", 3) },
+        { "output": "tx", "channel": 1, "source": source("mics", 2) }
+    ]);
+    let (status, body) = nmouse.map(device.device, changes).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    let (_, request) = device.patches().pop().unwrap();
+    assert_eq!(request["activation"]["mode"], "activate_immediate");
+    assert_eq!(
+        request["action"],
+        json!({ "tx": {
+            "0": { "input": "mics", "channel_index": 3 },
+            "1": { "input": "mics", "channel_index": 2 }
+        } })
+    );
+    let is = |id: &'static str, map: Value| {
+        move |m: Option<&Value>| output(m, id).is_some_and(|o| o["map"] == map)
+    };
+    let swapped = json!([source("mics", 3), source("mics", 2)]);
+    nmouse.wait_for(&key, is("tx", swapped)).await;
+
+    let changes = json!([
+        { "output": "tx", "channel": 0, "source": null },
+        { "output": "tx", "channel": 1, "source": null }
+    ]);
+    let (status, body) = nmouse.map(device.device, changes).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    nmouse.wait_for(&key, is("tx", json!([null, null]))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mapping_changes_by_other_controllers_are_shown() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    device.add_mapping(2);
+    let nmouse = Nmouse::start(&registry).await;
+    let key = format!("state/mappings/{}", device.device);
+    nmouse.wait_for(&key, |m| m.is_some()).await;
+    let first = |m: Option<&Value>| output(m, "speakers").unwrap()["map"][0]["channel"].clone();
+
+    device.map("speakers", 0, "rx", 1);
+    nmouse.wait_for(&key, |m| first(m) == 1).await;
+
+    // a device that doesn't tell the registry needs a refresh
+    device.state.behaviour.lock().unwrap().silent = true;
+    device.map("speakers", 0, "rx", 0);
+    let url = nmouse.url(&format!("devices/{}/mapping/refresh", device.device));
+    let (status, body) = nmouse.send(nmouse.http.post(url)).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    nmouse.wait_for(&key, |m| first(m) == 0).await;
+
+    registry.remove("devices", device.device);
+    nmouse.wait_for(&key, |m| m.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn impossible_mappings_are_rejected() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let device = FakeDevice::start(&registry, "device").await;
+    let other = FakeDevice::start(&registry, "other").await;
+    device.add_mapping(4);
+    let nmouse = Nmouse::start(&registry).await;
+    let key = format!("state/mappings/{}", device.device);
+    nmouse.wait_for(&key, |m| m.is_some()).await;
+    nmouse.wait_for_device(&other).await;
+    let change = |output: &str, input: &str, channel: u32| {
+        json!([{ "output": output, "channel": 0,
+            "source": { "input": input, "channel": channel } }])
+    };
+
+    for (output, input, channel) in [
+        ("tx", "rx", 0),       // not routable
+        ("tx", "mics", 0),     // half a pair
+        ("speakers", "rx", 2), // there are only two channels
+        ("nothing", "rx", 0),
+    ] {
+        let (status, body) = nmouse
+            .map(device.device, change(output, input, channel))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "constraint");
+    }
+    let (status, _) = nmouse.map(device.device, json!([])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(device.patches().is_empty());
+
+    let (status, body) = nmouse.map(other.device, change("tx", "rx", 0)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body["message"].as_str().unwrap().contains("IS-08"));
+    let (status, _) = nmouse.map(Uuid::nil(), change("tx", "rx", 0)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    device.state.behaviour.lock().unwrap().error = Some("The device is locked".to_owned());
+    let (status, body) = nmouse.map(device.device, change("speakers", "rx", 0)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body["message"].as_str().unwrap().contains("locked"));
+}

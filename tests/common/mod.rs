@@ -235,6 +235,11 @@ pub struct DeviceState {
     /// The requests to change something.
     pub patches: Mutex<Vec<(String, Value)>>,
     pub constraints: Mutex<Value>,
+    /// The inputs and outputs of the Channel Mapping API.
+    pub io: Mutex<Value>,
+    /// The mapping by output and channel.
+    map: Mutex<Value>,
+    device: Uuid,
 }
 
 /// A device with a sender and a receiver.
@@ -258,8 +263,12 @@ impl FakeDevice {
     pub async fn start(registry: &FakeRegistry, label: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let id = Uuid::new_v4();
         let device = Self {
             state: Arc::new(DeviceState {
+                io: Mutex::default(),
+                map: Mutex::default(),
+                device: id,
                 registry: registry.clone(),
                 behaviour: Mutex::default(),
                 active: Mutex::default(),
@@ -269,13 +278,14 @@ impl FakeDevice {
                     { "destination_ip": {}, "destination_port": {}, "rtp_enabled": {} }
                 ])),
             }),
-            device: Uuid::new_v4(),
+            device: id,
             sender: Uuid::new_v4(),
             receiver: Uuid::new_v4(),
             url,
         };
         let app = Router::new()
             .route("/c/v1.1/single/{kind}/{id}/{what}", get(read).patch(stage))
+            .route("/m/v1.0/{*path}", get(read_mapping).post(change_mapping))
             .with_state(device.state.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         {
@@ -378,6 +388,71 @@ impl FakeDevice {
         id
     }
 
+    /// Adds a Channel Mapping API: an input for the receiver, one with `channels` local channels that
+    /// can only be mapped in pairs, an output for the sender, and one with `channels` local
+    /// channels which are all mapped to nothing.
+    pub fn add_mapping(&self, channels: usize) {
+        let registry = &self.state.registry;
+        let labels = |count: usize| -> Vec<Value> {
+            (1..=count)
+                .map(|i| json!({ "label": format!("Ch {i}") }))
+                .collect()
+        };
+        let properties = |name: &str| json!({ "name": name, "description": "" });
+        let stereo = json!([{ "label": "Left" }, { "label": "Right" }]);
+        let source = registry.get("senders", self.sender)["flow_id"]
+            .as_str()
+            .map(|flow| registry.get("flows", flow.parse().unwrap())["source_id"].clone());
+        *self.state.io.lock().unwrap() = json!({
+            "inputs": {
+                "rx": {
+                    "properties": properties("in"), "channels": stereo,
+                    "parent": { "id": self.receiver, "type": "receiver" },
+                    "caps": { "reordering": true, "block_size": 1 }
+                },
+                "mics": {
+                    "properties": properties("Mics"), "channels": labels(channels),
+                    "parent": { "id": null, "type": null },
+                    "caps": { "reordering": true, "block_size": 2 }
+                }
+            },
+            "outputs": {
+                "tx": {
+                    "properties": properties("out"), "channels": stereo, "source_id": source,
+                    "caps": { "routable_inputs": ["mics", null] }
+                },
+                "speakers": {
+                    "properties": properties("Speakers"), "channels": labels(channels),
+                    "source_id": null, "caps": { "routable_inputs": null }
+                }
+            }
+        });
+        let unrouted = |count: usize| -> Value {
+            let channels = (0..count).map(|i| {
+                let entry = json!({ "input": null, "channel_index": null });
+                (i.to_string(), entry)
+            });
+            Value::Object(channels.collect())
+        };
+        *self.state.map.lock().unwrap() =
+            json!({ "tx": unrouted(2), "speakers": unrouted(channels) });
+        let mut device = registry.get("devices", self.device);
+        device["version"] = json!(version());
+        device["controls"].as_array_mut().unwrap().push(json!({
+            "type": "urn:x-nmos:control:cm-ctrl/v1.0", "href": format!("{}/m/v1.0/", self.url)
+        }));
+        registry.put("devices", device);
+    }
+
+    /// Changes the channel mapping like another controller would.
+    pub fn map(&self, output: &str, channel: u32, input: &str, input_channel: u32) {
+        let entry = json!({ "input": input, "channel_index": input_channel });
+        apply_mapping(
+            &self.state,
+            &json!({ output: { channel.to_string(): entry } }),
+        );
+    }
+
     /// Changes what a sender or receiver does like another controller would.
     pub fn activate(&self, id: Uuid, change: Value) {
         let is_sender = self.state.active.lock().unwrap()[&id.to_string()]
@@ -423,6 +498,53 @@ async fn read(
             ([("content-type", "application/sdp")], sdp).into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn read_mapping(State(state): State<Arc<DeviceState>>, Path(path): Path<String>) -> Response {
+    if let Some(response) = misbehave(&state).await {
+        return response;
+    }
+    match path.as_str() {
+        "io" => Json(state.io.lock().unwrap().clone()).into_response(),
+        "map/active" => {
+            let activation =
+                json!({ "mode": null, "requested_time": null, "activation_time": null });
+            let map = state.map.lock().unwrap().clone();
+            Json(json!({ "activation": activation, "map": map })).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn change_mapping(
+    State(state): State<Arc<DeviceState>>,
+    Path(path): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    assert_eq!(path, "map/activations");
+    let change = ("mapping".to_owned(), request.clone());
+    state.patches.lock().unwrap().push(change);
+    if let Some(response) = misbehave(&state).await {
+        return response;
+    }
+    apply_mapping(&state, &request["action"]);
+    Json(json!({ "1": request })).into_response()
+}
+
+fn apply_mapping(state: &DeviceState, action: &Value) {
+    {
+        let mut map = state.map.lock().unwrap();
+        for (output, channels) in action.as_object().unwrap() {
+            for (channel, entry) in channels.as_object().unwrap() {
+                map[output][channel] = entry.clone();
+            }
+        }
+    }
+    if !state.behaviour.lock().unwrap().silent {
+        let mut device = state.registry.get("devices", state.device);
+        device["version"] = json!(version());
+        state.registry.put("devices", device);
     }
 }
 
@@ -711,6 +833,13 @@ impl Nmouse {
         }
         self.send(self.http.post(self.url("connections")).json(&body))
             .await
+    }
+
+    /// Changes the channel mapping of a device.
+    pub async fn map(&self, device: Uuid, changes: Value) -> (StatusCode, Value) {
+        let url = self.url(&format!("devices/{device}/mapping"));
+        let request = self.http.post(url).json(&json!({ "changes": changes }));
+        self.send(request).await
     }
 
     pub async fn send(&self, request: reqwest::RequestBuilder) -> (StatusCode, Value) {

@@ -40,7 +40,7 @@ export type Lines = {
 };
 
 export type Cell = {
-  class: "" | "connected" | "connected warn" | "warn" | "failed" | "pending" | "incompatible";
+  class: "" | "connected" | "connected warn" | "connected failed" | "warn" | "failed" | "pending" | "incompatible";
   symbol: string;
   hint: string;
 };

@@ -12,6 +12,7 @@ import type { ReceiverView } from "./types/ReceiverView";
 import type { RegistryView } from "./types/RegistryView";
 import type { RouteView } from "./types/RouteView";
 import type { SenderView } from "./types/SenderView";
+import type { StatusView } from "./types/StatusView";
 import type { Settings } from "./types/Settings";
 
 type ById<T> = Record<string, T>;
@@ -27,6 +28,8 @@ export type State = {
   routes: ById<RouteView>;
   /** The channel mappings by device, only of those that offer it. */
   mappings: ById<MappingView>;
+  /** By sender or receiver, only of those whose device reports it. */
+  statuses: ById<StatusView>;
 };
 
 const empty = (): State => ({
@@ -38,6 +41,7 @@ const empty = (): State => ({
   receivers: {},
   routes: {},
   mappings: {},
+  statuses: {},
 });
 
 const COLLECTIONS = [
@@ -47,6 +51,7 @@ const COLLECTIONS = [
   "receivers",
   "routes",
   "mappings",
+  "statuses",
 ] as const;
 
 const [state, setState] = createStore<State>(empty());

@@ -1,10 +1,18 @@
 import { A, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import { disconnect } from "./actions";
-import { changeSender, fetchResource } from "./api";
+import { changeSender, fetchResource, resetStatus } from "./api";
 import { confirm, showError } from "./feedback";
+import {
+  countersOf,
+  DOMAIN,
+  hasHistory,
+  HEALTH,
+  problemOf,
+} from "./health";
 import { directionOf } from "./mapping";
 import { byGroup, byName, fullName, nameOf, state } from "./state";
+import type { Health as HealthValue } from "./types/Health";
 import type { DeviceView } from "./types/DeviceView";
 import type { LegView } from "./types/LegView";
 import type { NodeView } from "./types/NodeView";
@@ -74,6 +82,92 @@ function Activity(props: { active: boolean | null }) {
           ? "active"
           : "inactive"}
     </span>
+  );
+}
+
+const healthClass = (health: HealthValue) => ({
+  on: health === "healthy",
+  warn: health === "partiallyHealthy",
+  severe: health === "unhealthy",
+});
+
+/** What the device reports about a sender or receiver, if it does. */
+function Health(props: { it: SenderView | ReceiverView }) {
+  const [busy, setBusy] = createSignal(false);
+  const reset = async () => {
+    setBusy(true);
+    await resetStatus(props.it.id).catch((e) =>
+      showError(`Could not reset the status of ${fullName(props.it)}`, e),
+    );
+    setBusy(false);
+  };
+  return (
+    <Show when={state.statuses[props.it.id]}>
+      {(status) => (
+        <section class="health">
+          <h4>
+            Health{" "}
+            <span class="tag" classList={healthClass(status().health)}>
+              {HEALTH[status().health]}
+            </span>
+            <Show when={hasHistory(status())}>
+              <button
+                disabled={busy()}
+                title="Resets the messages and counters"
+                onClick={reset}
+              >
+                Reset
+              </button>
+            </Show>
+          </h4>
+          <dl>
+            <For
+              each={status().domains.filter((it) => it.health !== "inactive")}
+            >
+              {(it) => (
+                <Row name={DOMAIN[it.domain]}>
+                  <span
+                    classList={{
+                      problem: it.health === "partiallyHealthy",
+                      "severe-text": it.health === "unhealthy",
+                    }}
+                  >
+                    {HEALTH[it.health]}
+                  </span>
+                  <Show when={it.transitions > 0}>
+                    <span
+                      class="faint"
+                      title="How often the status got worse since the last reset"
+                    >
+                      , got worse {it.transitions}×
+                    </span>
+                  </Show>
+                  <Show
+                    when={
+                      it.domain === "synchronization" &&
+                      it.health !== "notUsed" &&
+                      status().synchronizationSource
+                    }
+                  >
+                    {(source) => <div class="faint">{source()}</div>}
+                  </Show>
+                  <Show when={it.message}>
+                    <div class="faint">{it.message}</div>
+                  </Show>
+                </Row>
+              )}
+            </For>
+            <For each={countersOf(status())}>
+              {(it) => (
+                <Row name={it.name}>
+                  <span title={it.details}>{it.value}</span>
+                </Row>
+              )}
+            </For>
+          </dl>
+        </section>
+      )}
+    </Show>
   );
 }
 
@@ -200,6 +294,7 @@ function Sender(props: { sender: SenderView }) {
           </For>
         </Row>
       </dl>
+      <Health it={props.sender} />
       <Show
         when={!editing()}
         fallback={
@@ -331,6 +426,7 @@ function Receiver(props: { receiver: ReceiverView }) {
         </Row>
         <MappedTo receiver={props.receiver} />
       </dl>
+      <Health it={props.receiver} />
       <Show when={route() && route()?.state !== "pending"}>
         <div class="buttons">
           <button onClick={() => disconnect(props.receiver)}>Disconnect</button>
@@ -391,6 +487,12 @@ function Device(props: { device: DeviceView }) {
       </Show>
       <Problem text={props.device.fault} />
       <Problem text={props.device.controlError ?? CONTROL[props.device.control]} />
+      <Problem
+        text={
+          props.device.monitoringError &&
+          `The health of its senders and receivers is unknown. ${props.device.monitoringError}`
+        }
+      />
       <Show when={state.mappings[props.device.id]}>
         <p>
           Channel mapping:{" "}
@@ -441,6 +543,22 @@ export default function Devices() {
     );
     return result;
   });
+  /** The numbers of senders and receivers with problems. */
+  const problems = createMemo(() => {
+    const result = new Map<string, { severe: number; others: number }>();
+    for (const it of [
+      ...Object.values(state.senders),
+      ...Object.values(state.receivers),
+    ]) {
+      const problem = problemOf(it.id);
+      if (problem) {
+        const count = result.get(it.deviceId) ?? { severe: 0, others: 0 };
+        count[problem.isSevere ? "severe" : "others"]++;
+        result.set(it.deviceId, count);
+      }
+    }
+    return result;
+  });
   const devices = createMemo(() =>
     Object.values(state.devices)
       .filter((it) => nameOf(it).toLowerCase().includes(filter().toLowerCase()))
@@ -474,6 +592,16 @@ export default function Devices() {
               </span>
               <Show when={it.fault ? "Faulty" : CONTROL[it.control]}>
                 {(problem) => <span class="problem">{problem()}</span>}
+              </Show>
+              <Show when={problems().get(it.id)?.severe}>
+                {(count) => (
+                  <span class="problem severe-text">{count()} unhealthy</span>
+                )}
+              </Show>
+              <Show when={problems().get(it.id)?.others}>
+                {(count) => (
+                  <span class="problem">{count()} partially healthy</span>
+                )}
               </Show>
             </A>
           )}

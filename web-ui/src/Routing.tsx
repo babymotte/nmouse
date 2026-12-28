@@ -4,6 +4,7 @@
  */
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { connect, disconnect } from "./actions";
+import { problemOf } from "./health";
 import Matrix, {
   type Cell,
   type Heading,
@@ -141,7 +142,7 @@ function cellState(sender: SenderView, receiver: ReceiverView): Cell {
           symbol: "⏲",
           hint: "To be connected when the sender is available.",
         };
-      default:
+      default: {
         if (route.stale) {
           return {
             class: "connected warn",
@@ -156,7 +157,16 @@ function cellState(sender: SenderView, receiver: ReceiverView): Cell {
             hint: "Connected, but the sender is inactive.",
           };
         }
+        const problem = problemOf(receiver.id);
+        if (problem) {
+          return {
+            class: problem.isSevere ? "connected failed" : "connected warn",
+            symbol: problem.isSevere ? "!" : "✓",
+            hint: `Connected. ${problem.text}`,
+          };
+        }
         return { class: "connected", symbol: "✓", hint: "Connected" };
+      }
     }
   }
   const reason = receiver.incompatible[sender.signature];
@@ -219,7 +229,8 @@ export default function Routing() {
             class="dot"
             classList={{
               on: it().active === true,
-              problem: !!warningOf(it()),
+              problem: !!(warningOf(it()) ?? problemOf(it().id)),
+              severe: problemOf(it().id)?.isSevere,
             }}
           />
           <span class="name">{nameOf(it())}</span>
@@ -236,6 +247,7 @@ export default function Routing() {
       it.summary,
       it.active === false ? "Inactive" : null,
       warningOf(it),
+      problemOf(it.id)?.text,
     ]
       .filter(Boolean)
       .join("\n");

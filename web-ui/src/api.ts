@@ -61,6 +61,10 @@ export const changeMapping = (deviceId: string, change: MappingRequest) =>
 export const refreshMapping = (deviceId: string) =>
   request("POST", `devices/${deviceId}/mapping/refresh`);
 
+/** Resets the messages and counters of a sender or receiver. */
+export const resetStatus = (id: string) =>
+  request("POST", `statuses/${id}/reset`);
+
 export const saveSettings = (settings: Settings) =>
   request("PUT", "settings", settings);
 

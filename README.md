@@ -11,6 +11,10 @@ For devices that offer channel mapping (IS-08), it also shows and changes which 
 output channels get: the inputs page has the channels a device uses itself, usually those of its
 receivers, and the outputs page the ones it sends.
 
+For devices that report it (BCP-008-01 and BCP-008-02 via IS-12), it shows whether senders and
+receivers actually work: the matrix highlights connections with problems, and the devices page has the
+details.
+
 nmouse needs an NMOS registry (IS-04 Query API). Senders and receivers are controlled via IS-05.
 
 > **There is no login.** Everyone who can reach the web UI can change connections and channel
@@ -61,6 +65,8 @@ registry can be changed in the preferences of the web UI.
 - Changes of a channel mapping by others show up if the device reports them to the registry. IS-08
   doesn't require that for outputs without a source. The inputs and outputs pages have a button to
   refresh.
+- The health of senders and receivers is updated when it changes, but the counters, e.g. of lost
+  packets, are only read every 10 seconds because devices don't report changes of them.
 - Restoring lost connections doesn't include channel mappings.
 - A device that disappears without unregistering stays listed until the registry drops it.
 

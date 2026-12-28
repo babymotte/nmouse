@@ -6,6 +6,7 @@ import { createStore, produce, reconcile } from "solid-js/store";
 import { connect, type Value, type Worterbuch } from "worterbuch-js";
 import { fetchToken } from "./api";
 import type { DeviceView } from "./types/DeviceView";
+import type { MappingView } from "./types/MappingView";
 import type { NodeView } from "./types/NodeView";
 import type { ReceiverView } from "./types/ReceiverView";
 import type { RegistryView } from "./types/RegistryView";
@@ -24,6 +25,8 @@ export type State = {
   receivers: ById<ReceiverView>;
   /** by receiver */
   routes: ById<RouteView>;
+  /** The channel mappings by device, only of those that offer it. */
+  mappings: ById<MappingView>;
 };
 
 const empty = (): State => ({
@@ -34,6 +37,7 @@ const empty = (): State => ({
   senders: {},
   receivers: {},
   routes: {},
+  mappings: {},
 });
 
 const COLLECTIONS = [
@@ -42,6 +46,7 @@ const COLLECTIONS = [
   "senders",
   "receivers",
   "routes",
+  "mappings",
 ] as const;
 
 const [state, setState] = createStore<State>(empty());
@@ -134,6 +139,8 @@ const collator = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: "base",
 });
+
+export const compareNames = (a: string, b: string) => collator.compare(a, b);
 
 /** The label of a resource. They may be empty and don't have to be unique. */
 export const nameOf = (it: { id: string; label: string }) =>

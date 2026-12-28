@@ -2,6 +2,7 @@
 import { A, Navigate, Route, Router } from "@solidjs/router";
 import { Show, type ParentProps } from "solid-js";
 import { render } from "solid-js/web";
+import Channels from "./Channels";
 import Devices from "./Devices";
 import { Feedback } from "./feedback";
 import "./index.css";
@@ -50,6 +51,7 @@ function App(props: ParentProps) {
         </A>
         <nav aria-label="Pages">
           <A href="/routing">Routing</A>
+          <A href="/channels">Channels</A>
           <A href="/devices">Devices</A>
           <A href="/preferences">Preferences</A>
         </nav>
@@ -76,6 +78,7 @@ render(
       <ThemeApplier />
       <Router root={App}>
         <Route path="/routing" component={Routing} />
+        <Route path="/channels/:id?" component={Channels} />
         <Route path="/devices/:id?" component={Devices} />
         <Route path="/preferences" component={Preferences} />
         <Route path="*" component={() => <Navigate href="/routing" />} />

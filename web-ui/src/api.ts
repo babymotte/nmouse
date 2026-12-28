@@ -1,6 +1,7 @@
 /* The REST API of the backend. Failed requests throw an `ApiFailure` with a message for the user. */
 import type { ApiError } from "./types/ApiError";
 import type { ConnectionRequest } from "./types/ConnectionRequest";
+import type { MappingRequest } from "./types/MappingRequest";
 import type { SenderRequest } from "./types/SenderRequest";
 import type { Session } from "./types/Session";
 import type { Settings } from "./types/Settings";
@@ -53,6 +54,12 @@ export const disconnectReceiver = (receiverId: string) =>
 
 export const changeSender = (id: string, change: SenderRequest) =>
   request("PATCH", `senders/${id}`, change);
+
+export const changeMapping = (deviceId: string, change: MappingRequest) =>
+  request("POST", `devices/${deviceId}/mapping`, change);
+
+export const refreshMapping = (deviceId: string) =>
+  request("POST", `devices/${deviceId}/mapping/refresh`);
 
 export const saveSettings = (settings: Settings) =>
   request("PUT", "settings", settings);

@@ -241,6 +241,45 @@ function routeText(route: RouteView | undefined): string {
   }
 }
 
+/** The outputs that get channels of a receiver, if its device offers channel mapping. */
+function MappedTo(props: { receiver: ReceiverView }) {
+  const outputs = createMemo(() => {
+    const mapping = state.mappings[props.receiver.deviceId];
+    const inputs = mapping?.inputs
+      .filter((it) => it.receiverId === props.receiver.id)
+      .map((it) => it.id);
+    return inputs?.length
+      ? mapping.outputs.filter((output) =>
+          output.map.some((source) => source && inputs.includes(source.input)),
+        )
+      : null;
+  });
+  return (
+    <Show when={outputs()}>
+      {(outputs) => (
+        <Row name="Mapped to">
+          <A href={`/channels/${props.receiver.deviceId}`}>
+            <Show
+              when={outputs().length > 0}
+              fallback={
+                <span
+                  class={state.routes[props.receiver.id] ? "problem" : "faint"}
+                >
+                  no output
+                </span>
+              }
+            >
+              {outputs()
+                .map((it) => it.name)
+                .join(", ")}
+            </Show>
+          </A>
+        </Row>
+      )}
+    </Show>
+  );
+}
+
 function Receiver(props: { receiver: ReceiverView }) {
   const route = () => state.routes[props.receiver.id];
   const sender = () => {
@@ -285,6 +324,7 @@ function Receiver(props: { receiver: ReceiverView }) {
           </Show>
           <span classList={{ faint: !!sender() }}>{routeText(route())}</span>
         </Row>
+        <MappedTo receiver={props.receiver} />
       </dl>
       <Show when={route() && route()?.state !== "pending"}>
         <div class="buttons">
@@ -346,6 +386,11 @@ function Device(props: { device: DeviceView }) {
       </Show>
       <Problem text={props.device.fault} />
       <Problem text={props.device.controlError ?? CONTROL[props.device.control]} />
+      <Show when={state.mappings[props.device.id]}>
+        <p>
+          <A href={`/channels/${props.device.id}`}>Channel mapping</A>
+        </p>
+      </Show>
       <h4>Senders</h4>
       <div class="cards">
         <For each={senders()} fallback={<p class="faint">none</p>}>

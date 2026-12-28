@@ -1,62 +1,27 @@
 /*
  * The routing matrix: receivers are rows, senders are columns, both grouped by device and by the
- * natural groups within it. Only what is visible is rendered, so its size doesn't matter much.
+ * natural groups within it.
  */
-import {
-  createMemo,
-  createSignal,
-  For,
-  onCleanup,
-  onMount,
-  Show,
-} from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { connect, disconnect } from "./actions";
+import Matrix, {
+  type Cell,
+  type Heading,
+  type Lines,
+  type Position,
+} from "./Matrix";
 import { byGroup, byName, fullName, nameOf, state } from "./state";
 import type { ReceiverView } from "./types/ReceiverView";
 import type { RouteView } from "./types/RouteView";
 import type { SenderView } from "./types/SenderView";
 
-const CELL = 28;
-/** Rendered beyond the visible area. */
-const OVERSCAN = 4;
-
 type Endpoint = SenderView | ReceiverView;
-
-/**
- * A row or column is identified by a string, which makes for stable elements: the ID of a sender or
- * receiver, or `device/…` or `group/…` for a heading.
- */
-const isHeading = (key: string) => key.includes("/");
-
-type Heading = {
-  /** What is collapsed: a device, or a group, which may have members in several devices. */
-  id: string;
-  name: string;
-  isGroup: boolean;
-  /** The senders or receivers below. */
-  members: string[];
-};
-
-type Lines = {
-  keys: string[];
-  headings: Map<string, Heading>;
-  /** The senders or receivers below the heading of a group. */
-  grouped: Set<string>;
-};
 
 const [collapsedRows, setCollapsedRows] = createSignal(new Set<string>());
 const [collapsedColumns, setCollapsedColumns] = createSignal(new Set<string>());
 const [rowFilter, setRowFilter] = createSignal("");
 const [columnFilter, setColumnFilter] = createSignal("");
 const [format, setFormat] = createSignal("");
-
-const toggled = (all: Set<string>, id: string) => {
-  const next = new Set(all);
-  if (!next.delete(id)) {
-    next.add(id);
-  }
-  return next;
-};
 
 /**
  * Whether the groups of a device tell its senders or receivers apart. They don't if there is only
@@ -156,9 +121,7 @@ function warningOf(it: Endpoint): string | null {
   return it.fault ? `Faulty: ${it.fault}` : it.error;
 }
 
-type CellState = { class: string; symbol: string; hint: string };
-
-function cellState(sender: SenderView, receiver: ReceiverView): CellState {
+function cellState(sender: SenderView, receiver: ReceiverView): Cell {
   const route = state.routes[receiver.id];
   if (route && shownSender(route) === sender.id) {
     switch (route.state) {
@@ -223,66 +186,21 @@ export default function Routing() {
   const columns = createMemo(() =>
     lines(Object.values(state.senders), columnFilter(), collapsedColumns()),
   );
-  const rowIndex = createMemo(
-    () => new Map(rows().keys.map((key, i) => [key, i])),
-  );
-  const columnIndex = createMemo(
-    () => new Map(columns().keys.map((key, i) => [key, i])),
-  );
-  const top = (row: string) => `${(rowIndex().get(row) ?? 0) * CELL}px`;
-  const left = (column: string) =>
-    `${(columnIndex().get(column) ?? 0) * CELL}px`;
+  const [hover, setHover] = createSignal<Position | null>(null);
 
-  let viewport!: HTMLDivElement;
-  const [area, setArea] = createSignal({ x: 0, y: 0, width: 0, height: 0 });
-  const measure = () =>
-    setArea({
-      x: viewport.scrollLeft,
-      y: viewport.scrollTop,
-      width: viewport.clientWidth,
-      height: viewport.clientHeight,
-    });
-  onMount(() => {
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-    onCleanup(() => observer.disconnect());
-  });
-  const visible = (keys: string[], offset: number, size: number) =>
-    keys.slice(
-      Math.max(0, Math.floor(offset / CELL) - OVERSCAN),
-      Math.ceil((offset + size) / CELL) + OVERSCAN,
-    );
-  const visibleRows = createMemo(() =>
-    visible(rows().keys, area().y, area().height),
-  );
-  const visibleColumns = createMemo(() =>
-    visible(columns().keys, area().x, area().width),
-  );
-
-  const [hover, setHover] = createSignal<{
-    row: string;
-    column: string;
-  } | null>(null);
-
-  /** The number of routes between two lines of which at least one is a heading. */
-  const routesBetween = (row: string, column: string) => {
-    const receivers = rows().headings.get(row)?.members ?? [row];
-    const senders = new Set(columns().headings.get(column)?.members ?? [column]);
-    return receivers.filter((id) => {
-      const route = state.routes[id];
-      const sender = route && shownSender(route);
-      return !!sender && senders.has(sender);
-    }).length;
+  const endpoints = ({ row, column }: Position) => {
+    const receiver = state.receivers[row];
+    const sender = state.senders[column];
+    return sender && receiver ? { sender, receiver } : null;
   };
-
+  const cell = (at: Position) => {
+    const it = endpoints(at);
+    return it && cellState(it.sender, it.receiver);
+  };
   const info = () => {
     const at = hover();
-    const receiver = at && state.receivers[at.row];
-    const sender = at && state.senders[at.column];
-    if (!receiver || !sender) {
-      return null;
-    }
-    return { sender, receiver, hint: cellState(sender, receiver).hint };
+    const it = at && endpoints(at);
+    return it && { ...it, hint: cellState(it.sender, it.receiver).hint };
   };
 
   const formats = createMemo(() => [
@@ -292,20 +210,6 @@ export default function Routing() {
         .filter((it) => it !== null),
     ),
   ]);
-
-  const HeadingButton = (props: {
-    heading: Heading;
-    collapsed: Set<string>;
-    setCollapsed: (change: (all: Set<string>) => Set<string>) => void;
-  }) => (
-    <button
-      aria-expanded={!props.collapsed.has(props.heading.id)}
-      onClick={() => props.setCollapsed((all) => toggled(all, props.heading.id))}
-    >
-      <span class="chevron" />
-      <span class="name">{props.heading.name}</span>
-    </button>
-  );
 
   const EndpointHeading = (props: { it: Endpoint | undefined }) => (
     <Show when={props.it}>
@@ -379,177 +283,49 @@ export default function Routing() {
           </Show>
         </p>
       </div>
-      <div
-        class="matrix"
-        ref={viewport}
-        onScroll={measure}
-        onMouseLeave={() => setHover(null)}
-        style={{
-          "--cell": `${CELL}px`,
-          "--rows": rows().keys.length,
-          "--columns": columns().keys.length,
+      <Matrix
+        rows={{
+          title: "Receivers",
+          lines: rows(),
+          collapsed: collapsedRows(),
+          setCollapsed: setCollapsedRows,
+          heading: (id) => (
+            <>
+              <EndpointHeading it={state.receivers[id]} />
+              <Show when={state.routes[id]?.state === "external"}>
+                <span
+                  class="tag"
+                  title="Receives something that is not a sender in the registry"
+                >
+                  external
+                </span>
+              </Show>
+            </>
+          ),
+          tooltip: (id) => tooltip(state.receivers[id]),
         }}
-      >
-        <div class="corner">
-          <span class="senders">Senders</span>
-          <span class="receivers">Receivers</span>
-        </div>
-        <div class="column-headings">
-          <For each={visibleColumns()}>
-            {(key) => {
-              const heading = () => columns().headings.get(key);
-              const sender = () => state.senders[key];
-              return (
-                <div
-                  class="heading"
-                  classList={{
-                    device: heading()?.isGroup === false,
-                    group: heading()?.isGroup,
-                    hover: hover()?.column === key,
-                  }}
-                  style={{ left: left(key) }}
-                  title={heading()?.name ?? tooltip(sender())}
-                >
-                  <Show
-                    when={heading()}
-                    fallback={<EndpointHeading it={sender()} />}
-                  >
-                    {(it) => (
-                      <HeadingButton
-                        heading={it()}
-                        collapsed={collapsedColumns()}
-                        setCollapsed={setCollapsedColumns}
-                      />
-                    )}
-                  </Show>
-                </div>
-              );
-            }}
-          </For>
-        </div>
-        <div class="row-headings">
-          <For each={visibleRows()}>
-            {(key) => {
-              const heading = () => rows().headings.get(key);
-              const receiver = () => state.receivers[key];
-              return (
-                <div
-                  class="heading"
-                  classList={{
-                    device: heading()?.isGroup === false,
-                    group: heading()?.isGroup,
-                    grouped: rows().grouped.has(key),
-                    hover: hover()?.row === key,
-                  }}
-                  style={{ top: top(key) }}
-                  title={heading()?.name ?? tooltip(receiver())}
-                >
-                  <Show
-                    when={heading()}
-                    fallback={
-                      <>
-                        <EndpointHeading it={receiver()} />
-                        <Show when={state.routes[key]?.state === "external"}>
-                          <span
-                            class="tag"
-                            title="Receives something that is not a sender in the registry"
-                          >
-                            external
-                          </span>
-                        </Show>
-                      </>
-                    }
-                  >
-                    {(it) => (
-                      <HeadingButton
-                        heading={it()}
-                        collapsed={collapsedRows()}
-                        setCollapsed={setCollapsedRows}
-                      />
-                    )}
-                  </Show>
-                </div>
-              );
-            }}
-          </For>
-        </div>
-        <div class="cells">
-          {/* what is hovered may be gone or filtered out */}
-          <Show when={rowIndex().has(hover()?.row ?? "")}>
-            <div class="band row" style={{ top: top(hover()?.row ?? "") }} />
-          </Show>
-          <Show when={columnIndex().has(hover()?.column ?? "")}>
-            <div
-              class="band column"
-              style={{ left: left(hover()?.column ?? "") }}
-            />
-          </Show>
-          <For each={visibleRows()}>
-            {(row) => (
-              <For each={visibleColumns()}>
-                {(column) => {
-                  const position = () => ({ top: top(row), left: left(column) });
-                  const enter = () => setHover({ row, column });
-                  if (isHeading(row) || isHeading(column)) {
-                    // only what is collapsed; otherwise the lines below have the crosspoints
-                    const isExpanded = (all: Lines, key: string, ids: Set<string>) =>
-                      isHeading(key) && !ids.has(all.headings.get(key)?.id ?? "");
-                    const count = createMemo(() =>
-                      isExpanded(rows(), row, collapsedRows()) ||
-                      isExpanded(columns(), column, collapsedColumns())
-                        ? 0
-                        : routesBetween(row, column),
-                    );
-                    return (
-                      <div
-                        class="cell group"
-                        style={position()}
-                        onMouseEnter={enter}
-                      >
-                        {count() || ""}
-                      </div>
-                    );
-                  }
-                  const cell = createMemo(() => {
-                    const sender = state.senders[column];
-                    const receiver = state.receivers[row];
-                    return sender && receiver
-                      ? cellState(sender, receiver)
-                      : null;
-                  });
-                  const label = () => {
-                    const sender = state.senders[column];
-                    const receiver = state.receivers[row];
-                    return sender && receiver
-                      ? `${fullName(sender)} to ${fullName(receiver)}. ${cell()?.hint}`
-                      : "";
-                  };
-                  return (
-                    <button
-                      class={`cell ${cell()?.class ?? ""}`}
-                      style={position()}
-                      title={cell()?.hint}
-                      aria-label={label()}
-                      aria-pressed={cell()?.class.startsWith("connected")}
-                      onMouseEnter={enter}
-                      onFocus={enter}
-                      onClick={() => {
-                        const sender = state.senders[column];
-                        const receiver = state.receivers[row];
-                        if (sender && receiver) {
-                          onCellClick(sender, receiver);
-                        }
-                      }}
-                    >
-                      {cell()?.symbol}
-                    </button>
-                  );
-                }}
-              </For>
-            )}
-          </For>
-        </div>
-      </div>
+        columns={{
+          title: "Senders",
+          lines: columns(),
+          collapsed: collapsedColumns(),
+          setCollapsed: setCollapsedColumns,
+          heading: (id) => <EndpointHeading it={state.senders[id]} />,
+          tooltip: (id) => tooltip(state.senders[id]),
+        }}
+        cell={cell}
+        label={(at) => {
+          const it = endpoints(at);
+          return it ? `${fullName(it.sender)} to ${fullName(it.receiver)}` : "";
+        }}
+        connectedTo={(id) => state.routes[id] && shownSender(state.routes[id])}
+        onClick={(at) => {
+          const it = endpoints(at);
+          if (it) {
+            onCellClick(it.sender, it.receiver);
+          }
+        }}
+        onHover={setHover}
+      />
       <Show when={rows().keys.length === 0 || columns().keys.length === 0}>
         <p class="empty">
           {rows().keys.length === 0 && columns().keys.length === 0

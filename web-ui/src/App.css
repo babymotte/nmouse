@@ -180,6 +180,7 @@ header nav a.active {
   overflow: auto;
   border-top: 1px solid var(--border);
   font-size: 0.8125rem;
+  user-select: none;
 }
 
 .corner,
@@ -208,12 +209,12 @@ header nav a.active {
   position: absolute;
 }
 
-.corner .senders {
+.corner .columns {
   top: 0.8rem;
   right: 0.8rem;
 }
 
-.corner .receivers {
+.corner .rows {
   bottom: 0.8rem;
   left: 0.8rem;
 }

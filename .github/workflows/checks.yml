@@ -45,6 +45,7 @@ jobs:
           cache-dependency-path: web-ui/package-lock.json
       - run: npm ci
       - run: npm run build
+      - run: npm test
 
   image:
     runs-on: ubuntu-24.04

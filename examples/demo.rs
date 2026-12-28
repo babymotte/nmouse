@@ -31,6 +31,11 @@ async fn main() {
             json!({ "master_enable": true, "sender_id": null }),
         );
     }
+    for (device, channels) in devices.iter().step_by(2).zip([8, 64]) {
+        device.add_mapping(channels);
+        device.map("speakers", 0, "rx", 0);
+        device.map("speakers", 1, "rx", 1);
+    }
     if let Some(device) = devices.last() {
         for camera in ["Camera 1", "Camera 2"] {
             for (role, label) in [

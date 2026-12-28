@@ -1,7 +1,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{FakeDevice, FakeRegistry, Nmouse, tungstenite_text, version};
+use common::{FakeDevice, FakeRegistry, Nmouse, tai_now, tungstenite_text, version};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -30,7 +30,12 @@ async fn resources_follow_the_registry() {
     assert_eq!(sender["summary"], "L24, 48 kHz, 2 ch");
     assert_eq!(sender["channels"], json!(["L", "R"]));
     assert_eq!(sender["legs"][0]["destinationIp"], "239.0.0.1");
-    assert_eq!(nmouse.get("state/registry").unwrap()["connected"], true);
+    // only after all types of resources have been read
+    nmouse
+        .wait_for("state/registry", |r| {
+            r.is_some_and(|r| r["connected"] == true)
+        })
+        .await;
 
     // added, changed and removed while connected
     let second = FakeDevice::start(&registry, "second").await;
@@ -771,4 +776,247 @@ async fn the_health_is_unknown_without_a_connection() {
 
     registry.remove("devices", device.device);
     nmouse.wait_for(&key, |s| s.is_none()).await;
+}
+
+fn in_millis(duration: Duration) -> u64 {
+    let utc = tai_now() - Duration::from_secs(37);
+    (utc + duration).as_millis().try_into().unwrap()
+}
+
+/// When a device was told to change its receiver.
+fn requested_times(device: &FakeDevice) -> Vec<Value> {
+    let patches = device.patches();
+    let activations = patches.iter().map(|(_, patch)| &patch["activation"]);
+    activations
+        .filter(|it| it["mode"] == "activate_scheduled_absolute")
+        .map(|it| it["requested_time"].clone())
+        .collect()
+}
+
+async fn wait_for_switch(nmouse: &Nmouse, state: &str) -> (Uuid, Value) {
+    for _ in 0..100 {
+        if let Some((id, switch)) = nmouse.switches().pop()
+            && switch["state"] == state
+        {
+            return (id, switch);
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("there is no switch that is {state}");
+}
+
+async fn wait_for_no_switch(nmouse: &Nmouse) {
+    // or else there may not be any state yet
+    nmouse.wait_for("state/registry", |r| r.is_some()).await;
+    for _ in 0..50 {
+        if nmouse.switches().is_empty() {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("there are still {:?}", nmouse.switches());
+}
+
+async fn two_devices() -> (FakeRegistry, FakeDevice, FakeDevice, Nmouse) {
+    let (registry, _task) = FakeRegistry::start().await;
+    let first = FakeDevice::start(&registry, "first").await;
+    let second = FakeDevice::start(&registry, "second").await;
+    let nmouse = Nmouse::start(&registry).await;
+    nmouse.wait_for_device(&first).await;
+    nmouse.wait_for_device(&second).await;
+    (registry, first, second, nmouse)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_are_switched_together() {
+    let (_registry, first, second, nmouse) = two_devices().await;
+    let swapped = [
+        (first.receiver, Some(second.sender)),
+        (second.receiver, Some(first.sender)),
+    ];
+    let (status, body) = nmouse.switch(&swapped, None).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    for (receiver, sender) in swapped {
+        let route = nmouse.wait_for_route(receiver, "connected").await;
+        assert_eq!(route["senderId"], json!(sender));
+    }
+    assert_eq!(requested_times(&first).len(), 1);
+    assert_eq!(requested_times(&first), requested_times(&second));
+
+    // at a given time, one of them is disconnected
+    let at = in_millis(Duration::from_secs(4));
+    let changes = [
+        (first.receiver, Some(first.sender)),
+        (second.receiver, None),
+    ];
+    let (status, body) = nmouse.switch(&changes, Some(at)).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    let (_, switch) = wait_for_switch(&nmouse, "scheduled").await;
+    assert_eq!(switch["at"], at);
+    let is_connected_to = async |sender: Uuid| {
+        let key = format!("state/routes/{}", first.receiver);
+        nmouse
+            .wait_for(&key, |r| {
+                r.is_some_and(|r| r["senderId"] == json!(sender) && r["state"] == "connected")
+            })
+            .await;
+    };
+    is_connected_to(second.sender).await;
+    is_connected_to(first.sender).await;
+    assert!(in_millis(Duration::ZERO) >= at);
+    let key = format!("state/routes/{}", second.receiver);
+    nmouse.wait_for(&key, |r| r.is_none()).await;
+    let expected = format!("{}:{:09}", at / 1000 + 37, at % 1000 * 1_000_000);
+    for device in [&first, &second] {
+        let time = requested_times(device)[1].as_str().unwrap().to_owned();
+        let (seconds, nanos) = time.split_once(':').unwrap();
+        assert_eq!(format!("{seconds}:{nanos:0>9}"), expected);
+    }
+    wait_for_no_switch(&nmouse).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn either_all_connections_are_switched_or_none() {
+    let (_registry, first, second, nmouse) = two_devices().await;
+    let changes = [
+        (first.receiver, Some(first.sender)),
+        (second.receiver, Some(first.sender)),
+    ];
+    let fails = async |reason: &str| {
+        let (status, body) = nmouse.switch(&changes, None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert!(first.state.scheduled.lock().unwrap().is_empty());
+        message.to_owned()
+    };
+
+    second.state.behaviour.lock().unwrap().error = Some("Broken".into());
+    assert!(fails("Broken").await.contains("in @ second: "));
+    second.state.behaviour.lock().unwrap().error = None;
+    second.state.behaviour.lock().unwrap().is_slow_by = 30;
+    fails("s slow").await;
+    second.state.behaviour.lock().unwrap().is_slow_by = 0;
+    assert!(requested_times(&first).is_empty());
+
+    // the change of another controller is not cancelled
+    let id = second.receiver.to_string();
+    let foreign = json!({ "master_enable": false });
+    let set = |value: &Value| {
+        let mut scheduled = second.state.scheduled.lock().unwrap();
+        scheduled.insert(id.clone(), value.clone());
+    };
+    set(&foreign);
+    let message = fails("An activation is pending").await;
+    assert!(!message.contains("nevertheless"), "{message}");
+    let remaining = second.state.scheduled.lock().unwrap().remove(&id);
+    assert_eq!(remaining, Some(foreign));
+
+    second.state.behaviour.lock().unwrap().hangs = true;
+    fails("didn't answer in time").await;
+    assert!(second.state.scheduled.lock().unwrap().is_empty());
+    sleep(Duration::from_secs(1)).await;
+    for device in [&first, &second] {
+        let key = format!("state/routes/{}", device.receiver);
+        assert_eq!(nmouse.get(&key), None);
+    }
+
+    // nothing of that prevents another attempt
+    second.state.behaviour.lock().unwrap().hangs = false;
+    let (status, body) = nmouse.switch(&changes, None).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    nmouse.wait_for_route(second.receiver, "connected").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_that_do_not_switch_are_noticed() {
+    let (_registry, first, second, nmouse) = two_devices().await;
+    second.state.behaviour.lock().unwrap().is_forgetful = true;
+    let changes = [
+        (first.receiver, Some(first.sender)),
+        (second.receiver, Some(first.sender)),
+    ];
+    let (status, body) = nmouse.switch(&changes, None).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    nmouse.wait_for_route(first.receiver, "connected").await;
+    let route = nmouse.wait_for_route(second.receiver, "failed").await;
+    assert!(route["error"].as_str().unwrap().contains("clock"));
+    assert!(second.state.scheduled.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inactive_senders_are_only_enabled_for_a_switch_if_wanted() {
+    let (_registry, first, second, nmouse) = two_devices().await;
+    first.activate(first.sender, json!({ "master_enable": false }));
+    let key = format!("state/senders/{}", first.sender);
+    nmouse
+        .wait_for(&key, |s| s.unwrap()["active"] == false)
+        .await;
+    let changes = [(second.receiver, Some(first.sender))];
+    let (status, body) = nmouse.switch(&changes, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "sender_inactive");
+    let request = json!({
+        "changes": [{ "receiverId": second.receiver, "senderId": first.sender }],
+        "enableSenders": true
+    });
+    let request = nmouse.http.post(nmouse.url("switches")).json(&request);
+    let (status, body) = nmouse.send(request).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    nmouse.wait_for_route(second.receiver, "connected").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_changes_can_be_cancelled_and_survive_a_restart() {
+    let (registry, first, second, nmouse) = two_devices().await;
+    let changes = [
+        (first.receiver, Some(first.sender)),
+        (second.receiver, None),
+    ];
+    let cancel = async |nmouse: &Nmouse, id: Uuid| {
+        let url = nmouse.url(&format!("switches/{id}"));
+        nmouse.send(nmouse.http.delete(url)).await.0
+    };
+    let (status, _) = nmouse.switch(&[], None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let past = in_millis(Duration::ZERO) - 1000;
+    let (status, _) = nmouse.switch(&changes, Some(past)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // the devices have already accepted it
+    let soon = in_millis(Duration::from_secs(5));
+    nmouse.switch(&changes, Some(soon)).await;
+    let (id, _) = wait_for_switch(&nmouse, "scheduled").await;
+    assert_eq!(first.state.scheduled.lock().unwrap().len(), 1);
+    assert_eq!(cancel(&nmouse, id).await, NO_CONTENT);
+    assert!(first.state.scheduled.lock().unwrap().is_empty());
+    assert!(second.state.scheduled.lock().unwrap().is_empty());
+    wait_for_no_switch(&nmouse).await;
+    assert_eq!(cancel(&nmouse, id).await, StatusCode::NOT_FOUND);
+
+    // devices don't know about it yet
+    let requests = first.patches().len();
+    let later = in_millis(Duration::from_secs(3600));
+    let (status, _) = nmouse.switch(&changes, Some(later)).await;
+    assert_eq!(status, NO_CONTENT);
+    let (id, before) = wait_for_switch(&nmouse, "waiting").await;
+    let nmouse = Nmouse::start_in(&registry, nmouse.stop().await).await;
+    assert_eq!(wait_for_switch(&nmouse, "waiting").await, (id, before));
+    assert_eq!(cancel(&nmouse, id).await, NO_CONTENT);
+    assert_eq!(first.patches().len(), requests);
+
+    // missed while not running
+    nmouse.wait_for_device(&first).await;
+    nmouse.wait_for_device(&second).await;
+    let missed = in_millis(Duration::from_secs(12));
+    let (status, _) = nmouse.switch(&changes, Some(missed)).await;
+    assert_eq!(status, NO_CONTENT);
+    let data_dir = nmouse.stop().await;
+    sleep(Duration::from_secs(12)).await;
+    let nmouse = Nmouse::start_in(&registry, data_dir).await;
+    let (id, switch) = wait_for_switch(&nmouse, "failed").await;
+    assert!(switch["error"].as_str().unwrap().contains("not running"));
+    assert_eq!(cancel(&nmouse, id).await, NO_CONTENT);
+    let nmouse = Nmouse::start_in(&registry, nmouse.stop().await).await;
+    wait_for_no_switch(&nmouse).await;
 }

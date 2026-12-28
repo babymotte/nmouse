@@ -1,10 +1,14 @@
 //! What users can configure, and the persistent storage of it.
 
-use crate::{connection::restore::Routes, keys};
+use crate::{
+    connection::{restore::Routes, switch::Plan},
+    keys,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::{error, warn};
 use ts_rs::TS;
+use uuid::Uuid;
 use worterbuch_client::Worterbuch;
 
 /// What to do if a receiver is to be connected to a sender that doesn't send.
@@ -91,6 +95,33 @@ impl SettingsStore {
                 error!("Could not load the remembered connections: {e}");
                 Routes::new()
             }
+        }
+    }
+
+    pub async fn load_switches(&self) -> Vec<(Uuid, Plan)> {
+        match self.wb.pget::<Plan>(format!("{}/?", keys::SWITCHES)).await {
+            Ok(plans) => plans
+                .into_iter()
+                .filter_map(|it| Some((it.key.rsplit('/').next()?.parse().ok()?, it.value)))
+                .collect(),
+            Err(e) => {
+                error!("Could not load the scheduled changes: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub async fn save_switch(&self, id: Uuid, plan: &Plan) -> Result<(), String> {
+        self.wb
+            .set(format!("{}/{id}", keys::SWITCHES), plan)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn remove_switch(&self, id: Uuid) {
+        let key = format!("{}/{id}", keys::SWITCHES);
+        if let Err(e) = self.wb.delete_generic(key).await {
+            error!("Could not forget the scheduled change {id}: {e}");
         }
     }
 

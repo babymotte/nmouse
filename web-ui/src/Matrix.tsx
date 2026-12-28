@@ -42,6 +42,8 @@ export type Lines = {
 export type Cell = {
   class: "" | "connected" | "connected warn" | "connected failed" | "warn" | "failed" | "pending" | "incompatible";
   symbol: string;
+  /** What is going to happen to it. */
+  mark?: "connect" | "disconnect";
   hint: string;
 };
 
@@ -251,7 +253,7 @@ export default function Matrix(props: Props) {
                 const cell = createMemo(() => props.cell(at));
                 return (
                   <button
-                    class={`cell ${cell()?.class ?? ""}`}
+                    class={`cell ${cell()?.class ?? ""} ${cell()?.mark ?? ""}`}
                     style={position()}
                     title={cell()?.hint}
                     aria-label={`${props.label(at)}. ${cell()?.hint ?? ""}`}

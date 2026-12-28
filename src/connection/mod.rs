@@ -9,6 +9,7 @@ pub mod monitor;
 pub mod reader;
 pub mod restore;
 pub mod route;
+pub mod switch;
 
 use std::{
     collections::HashMap,

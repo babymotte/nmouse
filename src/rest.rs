@@ -7,6 +7,7 @@ use crate::{
         mapping::Mapper,
         monitor::Monitors,
         route::{LegChange, RouteError, Router},
+        switch::{Changes, Plan, Switcher},
     },
     model::{Kind, SharedModel},
     settings::{Settings, SettingsStore},
@@ -31,6 +32,7 @@ pub struct Api {
     pub model: SharedModel,
     pub router: Router,
     pub mapper: Mapper,
+    pub switcher: Switcher,
     pub monitors: Monitors,
     pub settings: SettingsStore,
     pub tokens: Tokens,
@@ -66,6 +68,7 @@ impl From<RouteError> for ApiError {
             RouteError::Incompatible(_) => (StatusCode::UNPROCESSABLE_ENTITY, "incompatible"),
             RouteError::Constraint(_) => (StatusCode::UNPROCESSABLE_ENTITY, "constraint"),
             RouteError::Invalid(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+            RouteError::Switch(_) => (StatusCode::BAD_GATEWAY, "switch"),
             RouteError::Device(DeviceError::Unreachable(_)) => {
                 (StatusCode::GATEWAY_TIMEOUT, "device_unreachable")
             }
@@ -100,6 +103,31 @@ pub struct ConnectionRequest {
     #[serde(default)]
     #[ts(optional)]
     enable_sender: Option<bool>,
+}
+
+/// Changes several connections at exactly the same time.
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../web-ui/src/types/")]
+pub struct SwitchRequest {
+    changes: Vec<ConnectionChange>,
+    /// In milliseconds since the UNIX epoch. As soon as possible if missing.
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    at: Option<u64>,
+    /// Whether to enable inactive senders. The settings decide if missing.
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    enable_senders: bool,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../web-ui/src/types/")]
+pub struct ConnectionChange {
+    receiver_id: Uuid,
+    /// `null` to disconnect the receiver.
+    sender_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -162,6 +190,8 @@ pub fn routes(api: Api) -> HttpRouter {
         .route("/api/v1/session", get(session))
         .route("/api/v1/connections", post(connect))
         .route("/api/v1/connections/{receiver}", delete(disconnect))
+        .route("/api/v1/switches", post(switch))
+        .route("/api/v1/switches/{id}", delete(cancel_switch))
         .route("/api/v1/senders/{id}", patch(change_sender))
         .route("/api/v1/devices/{id}/mapping", post(change_mapping))
         .route(
@@ -206,6 +236,33 @@ async fn connect(
 
 async fn disconnect(State(api): State<Api>, Path(receiver): Path<Uuid>) -> Result<StatusCode> {
     finish(async move { api.router.disconnect(receiver).await }).await
+}
+
+async fn switch(State(api): State<Api>, Json(request): Json<SwitchRequest>) -> Result<StatusCode> {
+    let changes: Changes = request
+        .changes
+        .into_iter()
+        .map(|change| (change.receiver_id, change.sender_id))
+        .collect();
+    let enable_senders = request.enable_senders;
+    finish(async move {
+        match request.at {
+            None => api.switcher.switch(changes, enable_senders).await,
+            Some(at) => {
+                let plan = Plan {
+                    at,
+                    changes,
+                    enable_senders,
+                };
+                api.switcher.schedule(plan).await
+            }
+        }
+    })
+    .await
+}
+
+async fn cancel_switch(State(api): State<Api>, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    finish(async move { api.switcher.cancel(id).await }).await
 }
 
 async fn change_sender(

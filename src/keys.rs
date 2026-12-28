@@ -7,3 +7,5 @@ pub const STATE: &str = "nmouse/state";
 pub const SETTINGS: &str = "nmouse/config/settings";
 /// The remembered connections by receiver.
 pub const ROUTES: &str = "nmouse/config/routes";
+/// Changes of connections that are to be made later on.
+pub const SWITCHES: &str = "nmouse/config/switches";

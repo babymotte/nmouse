@@ -226,12 +226,20 @@ pub struct Behaviour {
     /// Doesn't tell the registry about changes.
     pub silent: bool,
     pub delay: Duration,
+    /// Accepts scheduled activations but answers too late.
+    pub hangs: bool,
+    /// Accepts scheduled activations but doesn't perform them.
+    pub is_forgetful: bool,
+    /// How many seconds the clock is slow.
+    pub is_slow_by: u64,
 }
 
 pub struct DeviceState {
     registry: FakeRegistry,
     pub behaviour: Mutex<Behaviour>,
     active: Mutex<HashMap<String, Value>>,
+    /// The scheduled activations by sender or receiver.
+    pub scheduled: Mutex<HashMap<String, Value>>,
     /// The requests to change something.
     pub patches: Mutex<Vec<(String, Value)>>,
     pub constraints: Mutex<Value>,
@@ -288,6 +296,7 @@ impl FakeDevice {
                 registry: registry.clone(),
                 behaviour: Mutex::default(),
                 active: Mutex::default(),
+                scheduled: Mutex::default(),
                 patches: Mutex::default(),
                 constraints: Mutex::new(json!([
                     { "destination_ip": {}, "destination_port": {}, "rtp_enabled": {} },
@@ -300,6 +309,7 @@ impl FakeDevice {
             url,
         };
         let app = Router::new()
+            .route("/c/v1.1/", get(base))
             .route("/c/v1.1/single/{kind}/{id}/{what}", get(read).patch(stage))
             .route("/ncp/", get(control))
             .route("/m/v1.0/{*path}", get(read_mapping).post(change_mapping))
@@ -723,7 +733,56 @@ async fn stage(
     if let Some(response) = misbehave(&state).await {
         return response;
     }
-    Json(apply(&state, &kind, &id, &change)).into_response()
+    let activation = &change["activation"];
+    if activation["mode"].is_null() {
+        // it is not known here whether there was one
+        state.scheduled.lock().unwrap().remove(&id);
+        return Json(change).into_response();
+    }
+    if state.scheduled.lock().unwrap().contains_key(&id) {
+        let error = json!({ "code": 423, "error": "An activation is pending", "debug": null });
+        return (StatusCode::LOCKED, Json(error)).into_response();
+    }
+    if activation["mode"] == "activate_immediate" {
+        return Json(apply(&state, &kind, &id, &change)).into_response();
+    }
+    assert_eq!(activation["mode"], "activate_scheduled_absolute");
+    let time = activation["requested_time"].as_str().unwrap();
+    let (seconds, nanos) = time.split_once(':').unwrap();
+    let time = Duration::new(seconds.parse().unwrap(), nanos.parse().unwrap());
+    let remaining = time.checked_sub(tai_now()).expect("is in the future");
+    let accepted = change.clone();
+    state.scheduled.lock().unwrap().insert(id.clone(), accepted);
+    let (hangs, is_forgetful) = {
+        let behaviour = state.behaviour.lock().unwrap();
+        (behaviour.hangs, behaviour.is_forgetful)
+    };
+    if !is_forgetful {
+        let change = change.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(remaining).await;
+            let is_valid = state.scheduled.lock().unwrap().get(&id) == Some(&change);
+            if is_valid {
+                state.scheduled.lock().unwrap().remove(&id);
+                apply(&state, &kind, &id, &change);
+            }
+        });
+    }
+    if hangs {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    (StatusCode::ACCEPTED, Json(change)).into_response()
+}
+
+pub fn tai_now() -> Duration {
+    let now = std::time::SystemTime::now();
+    now.duration_since(std::time::UNIX_EPOCH).unwrap() + Duration::from_secs(37)
+}
+
+async fn base(State(state): State<Arc<DeviceState>>) -> Response {
+    let slow = Duration::from_secs(state.behaviour.lock().unwrap().is_slow_by);
+    let date = httpdate::fmt_http_date(std::time::SystemTime::now() - slow);
+    ([("date", date)], Json(json!(["bulk/", "single/"]))).into_response()
 }
 
 fn apply(state: &DeviceState, kind: &str, id: &str, change: &Value) -> Value {
@@ -923,6 +982,16 @@ impl Nmouse {
             .cloned()
     }
 
+    /// The connections that are to be switched together.
+    pub fn switches(&self) -> Vec<(Uuid, Value)> {
+        let state = self.state.lock().unwrap();
+        let switches = state.iter().filter_map(|(key, value)| {
+            let id = key.strip_prefix("nmouse/state/switches/")?;
+            Some((id.parse().unwrap(), value.clone()))
+        });
+        switches.collect()
+    }
+
     /// Waits until a value meets a condition.
     pub async fn wait_for(
         &self,
@@ -984,6 +1053,24 @@ impl Nmouse {
             body["enableSender"] = json!(enable);
         }
         self.send(self.http.post(self.url("connections")).json(&body))
+            .await
+    }
+
+    /// Changes several connections at once, now or at a time in milliseconds.
+    pub async fn switch(
+        &self,
+        changes: &[(Uuid, Option<Uuid>)],
+        at: Option<u64>,
+    ) -> (StatusCode, Value) {
+        let changes: Vec<Value> = changes
+            .iter()
+            .map(|(receiver, sender)| json!({ "receiverId": receiver, "senderId": sender }))
+            .collect();
+        let mut body = json!({ "changes": changes });
+        if let Some(at) = at {
+            body["at"] = json!(at);
+        }
+        self.send(self.http.post(self.url("switches")).json(&body))
             .await
     }
 

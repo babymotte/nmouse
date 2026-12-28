@@ -20,6 +20,7 @@ use crate::{
         monitor::Monitors,
         reader,
         route::Router,
+        switch::Switcher,
     },
     model::SharedModel,
     registry::discovery::RegistrySettings,
@@ -85,6 +86,13 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
     let settings = SettingsStore::load(wb.clone()).await;
     let (model, changes) = SharedModel::new();
     let router = Router::new(model.clone(), client.clone(), settings.subscribe());
+    let switcher = Switcher::load(
+        subsys.clone(),
+        model.clone(),
+        router.clone(),
+        settings.clone(),
+    )
+    .await;
     let mapper = Mapper::new(model.clone(), client.clone());
     let monitors = Monitors::new(model.clone());
 
@@ -172,6 +180,7 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
         model,
         router,
         mapper,
+        switcher,
         monitors,
         settings,
         tokens,

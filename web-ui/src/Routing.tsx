@@ -4,6 +4,7 @@
  */
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { connect, disconnect } from "./actions";
+import { markOf, toggle } from "./draft";
 import { problemOf } from "./health";
 import Matrix, {
   type Cell,
@@ -12,6 +13,13 @@ import Matrix, {
   type Position,
 } from "./Matrix";
 import { byGroup, byName, fullName, nameOf, state } from "./state";
+import Switches, {
+  draft,
+  formatTime,
+  isAboutToSwitch,
+  plannedFor,
+  setDraft,
+} from "./Switches";
 import type { ReceiverView } from "./types/ReceiverView";
 import type { RouteView } from "./types/RouteView";
 import type { SenderView } from "./types/SenderView";
@@ -122,6 +130,41 @@ function warningOf(it: Endpoint): string | null {
   return it.fault ? `Faulty: ${it.fault}` : it.error;
 }
 
+/** The sender that a receiver is connected to in a way that doesn't have to be renewed. */
+const currentSender = (receiver: ReceiverView) => {
+  const route = state.routes[receiver.id];
+  return route && !route.stale ? route.senderId : null;
+};
+
+/** A crosspoint including what is going to happen to it. */
+function markedCell(sender: SenderView, receiver: ReceiverView): Cell {
+  const cell = cellState(sender, receiver);
+  const markWith = (
+    changes: Parameters<typeof markOf>[0] | null | undefined,
+    symbol: string | null,
+    when: string,
+  ): Cell | null => {
+    const current = currentSender(receiver);
+    const mark =
+      changes && markOf(changes, receiver.id, sender.id, current);
+    return mark
+      ? {
+          class: cell.class,
+          mark,
+          symbol: symbol ?? (mark === "connect" ? "+" : "−"),
+          hint: `To be ${mark}ed ${when}. ${cell.hint}`.trim(),
+        }
+      : null;
+  };
+  const collected = markWith(draft(), null, "with the other changes");
+  if (collected) {
+    return collected;
+  }
+  const planned = plannedFor(receiver.id);
+  const when = planned?.at ? `at ${formatTime(planned.at)}` : "now";
+  return markWith(planned?.changes, "⏲", when) ?? cell;
+}
+
 function cellState(sender: SenderView, receiver: ReceiverView): Cell {
   const route = state.routes[receiver.id];
   if (route && shownSender(route) === sender.id) {
@@ -178,7 +221,15 @@ function cellState(sender: SenderView, receiver: ReceiverView): Cell {
 
 function onCellClick(sender: SenderView, receiver: ReceiverView) {
   const route = state.routes[receiver.id];
-  if (route?.state === "pending") {
+  const changes = draft();
+  if (changes) {
+    const current = currentSender(receiver);
+    if (sender.id === current || !receiver.incompatible[sender.signature]) {
+      setDraft(toggle(changes, receiver.id, sender.id, current));
+    }
+    return;
+  }
+  if (route?.state === "pending" || isAboutToSwitch(receiver.id)) {
     return;
   }
   const waiting = route?.state === "waiting" && route.targetId === sender.id;
@@ -205,12 +256,12 @@ export default function Routing() {
   };
   const cell = (at: Position) => {
     const it = endpoints(at);
-    return it && cellState(it.sender, it.receiver);
+    return it && markedCell(it.sender, it.receiver);
   };
   const info = () => {
     const at = hover();
     const it = at && endpoints(at);
-    return it && { ...it, hint: cellState(it.sender, it.receiver).hint };
+    return it && { ...it, hint: markedCell(it.sender, it.receiver).hint };
   };
 
   const formats = createMemo(() => [
@@ -277,6 +328,14 @@ export default function Routing() {
           <option value="">All formats</option>
           <For each={formats()}>{(it) => <option value={it}>{it}</option>}</For>
         </select>
+        <button
+          aria-pressed={draft() !== null}
+          title="Collect several changes and make them at exactly the same time, now or later"
+          disabled={draft() !== null}
+          onClick={() => setDraft({})}
+        >
+          Switch together …
+        </button>
         <p class="crosspoint-info">
           <Show
             when={info()}
@@ -295,6 +354,7 @@ export default function Routing() {
           </Show>
         </p>
       </div>
+      <Switches />
       <Matrix
         rows={{
           title: "Receivers",

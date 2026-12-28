@@ -4,6 +4,7 @@ import type { ConnectionRequest } from "./types/ConnectionRequest";
 import type { MappingRequest } from "./types/MappingRequest";
 import type { SenderRequest } from "./types/SenderRequest";
 import type { Session } from "./types/Session";
+import type { SwitchRequest } from "./types/SwitchRequest";
 import type { Settings } from "./types/Settings";
 
 export class ApiFailure extends Error {
@@ -51,6 +52,14 @@ export const connectReceiver = (connection: ConnectionRequest) =>
 
 export const disconnectReceiver = (receiverId: string) =>
   request("DELETE", `connections/${receiverId}`);
+
+/** Changes several connections at exactly the same time. */
+export const switchConnections = (change: SwitchRequest) =>
+  request("POST", "switches", change);
+
+/** Cancels a scheduled change or dismisses one that failed. */
+export const cancelSwitch = (id: string) =>
+  request("DELETE", `switches/${id}`);
 
 export const changeSender = (id: string, change: SenderRequest) =>
   request("PATCH", `senders/${id}`, change);

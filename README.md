@@ -7,6 +7,9 @@ elsewhere, for example by other controllers, show up without reloading the page.
 Senders and receivers are grouped by device, and within it by the natural groups their manufacturer
 defined (BCP-002-01).
 
+Several connections can be switched at exactly the same time, now or at a given time. If one of the
+devices refuses, none of them is switched.
+
 For devices that offer channel mapping (IS-08), it also shows and changes which input channels their
 output channels get: the inputs page has the channels a device uses itself, usually those of its
 receivers, and the outputs page the ones it sends.
@@ -61,7 +64,10 @@ registry can be changed in the preferences of the web UI.
 ## Limits
 
 - Only RTP multicast can be routed. Other senders and receivers are listed.
-- Scheduled activations and authorization (IS-10) are not supported.
+- Authorization (IS-10) is not supported.
+- Connections that are switched together need devices that support scheduled activations (IS-05) and
+  whose clocks are right. nmouse has to be running at the scheduled time. Channel mappings can't be
+  switched together.
 - Changes of a channel mapping by others show up if the device reports them to the registry. IS-08
   doesn't require that for outputs without a source. The inputs and outputs pages have a button to
   refresh.

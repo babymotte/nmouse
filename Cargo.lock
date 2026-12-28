@@ -1907,6 +1907,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hickory-resolver",
+ "httpdate",
  "jsonwebtoken",
  "mdns-sd 0.23.1",
  "miette",

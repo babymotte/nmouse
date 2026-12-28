@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -296,6 +296,27 @@ impl ConnectionClient {
         patch: &ReceiverPatch,
     ) -> Result<(), DeviceError> {
         self.patch(device, Kind::Receiver, id, patch).await
+    }
+
+    /// How many seconds the clock of a device is fast, at least, according to its web server. Their
+    /// clocks have a resolution of a second. `None` if the device doesn't tell.
+    pub async fn clock_error(&self, device: &Device) -> Option<f64> {
+        let before = SystemTime::now();
+        let response = self
+            .request(device, Api::Connection, Method::GET, "", None)
+            .await
+            .ok()?;
+        let after = SystemTime::now();
+        let date = response.headers().get(header::DATE)?.to_str().ok()?;
+        let date = httpdate::parse_http_date(date).ok()?;
+        let seconds = |later: SystemTime, earlier: SystemTime| {
+            later
+                .duration_since(earlier)
+                .map_or(0.0, |it| it.as_secs_f64())
+        };
+        let fast = seconds(date, after);
+        let slow = seconds(before, date + Duration::from_secs(1));
+        Some(fast - slow)
     }
 
     /// The inputs and outputs and how they are mapped.

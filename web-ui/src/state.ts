@@ -13,6 +13,7 @@ import type { RegistryView } from "./types/RegistryView";
 import type { RouteView } from "./types/RouteView";
 import type { SenderView } from "./types/SenderView";
 import type { StatusView } from "./types/StatusView";
+import type { SwitchView } from "./types/SwitchView";
 import type { Settings } from "./types/Settings";
 
 type ById<T> = Record<string, T>;
@@ -30,6 +31,8 @@ export type State = {
   mappings: ById<MappingView>;
   /** By sender or receiver, only of those whose device reports it. */
   statuses: ById<StatusView>;
+  /** Connections that are changed together, only those that are not completed. */
+  switches: ById<SwitchView>;
 };
 
 const empty = (): State => ({
@@ -42,6 +45,7 @@ const empty = (): State => ({
   routes: {},
   mappings: {},
   statuses: {},
+  switches: {},
 });
 
 const COLLECTIONS = [
@@ -52,6 +56,7 @@ const COLLECTIONS = [
   "routes",
   "mappings",
   "statuses",
+  "switches",
 ] as const;
 
 const [state, setState] = createStore<State>(empty());

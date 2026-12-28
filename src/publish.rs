@@ -8,6 +8,7 @@ use crate::{
         mapping::Mapping,
         monitor::{CounterKind, Status},
         route::{Phase, is_inactive},
+        switch::{Switch, SwitchPhase},
     },
     keys,
     model::{Kind, Model, Receiver, Sender, SharedModel, store::Entry},
@@ -113,6 +114,31 @@ view! {
     pub struct InputChannelView {
         pub input: String,
         pub channel: u32,
+    }
+}
+
+view! {
+    pub enum SwitchState {
+        /// Devices don't know about it yet.
+        Waiting,
+        Preparing,
+        Scheduled,
+        /// Nothing was changed.
+        Failed,
+    }
+}
+
+view! {
+    /// Several connections that are changed at the same time.
+    pub struct SwitchView {
+        pub id: Uuid,
+        /// In milliseconds since the UNIX epoch, `null` if it isn't determined yet.
+        #[ts(type = "number | null")]
+        pub at: Option<u64>,
+        pub state: SwitchState,
+        pub error: Option<String>,
+        /// The senders by receiver, `null` to disconnect it.
+        pub changes: BTreeMap<Uuid, Option<Uuid>>,
     }
 }
 
@@ -636,6 +662,10 @@ fn views(model: &Model) -> Views {
         }
     }
 
+    for (id, switch) in &model.switches {
+        let view = switch_view(*id, switch);
+        add(format!("switches/{id}"), serde_json::to_value(view));
+    }
     for (id, status) in &model.statuses {
         if model.senders.contains_key(id) || model.receivers.contains_key(id) {
             let view = status_view(*id, status);
@@ -658,6 +688,22 @@ fn views(model: &Model) -> Views {
         }
     }
     views
+}
+
+fn switch_view(id: Uuid, switch: &Switch) -> SwitchView {
+    let (state, error) = match &switch.phase {
+        SwitchPhase::Waiting => (SwitchState::Waiting, None),
+        SwitchPhase::Preparing => (SwitchState::Preparing, None),
+        SwitchPhase::Scheduled => (SwitchState::Scheduled, None),
+        SwitchPhase::Failed(e) => (SwitchState::Failed, Some(e.clone())),
+    };
+    SwitchView {
+        id,
+        at: switch.at,
+        state,
+        error,
+        changes: switch.changes.clone(),
+    }
 }
 
 fn status_view(id: Uuid, status: &Status) -> StatusView {

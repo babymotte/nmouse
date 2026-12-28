@@ -7,7 +7,7 @@ use super::{
 };
 use crate::connection::{
     client::DeviceError, endpoint::Endpoint, mapping::Mapping, monitor::Status,
-    route::RouteOperation,
+    route::RouteOperation, switch::Switch,
 };
 use nmos_rs::common::ApiVersion;
 use serde_json::Value;
@@ -81,6 +81,8 @@ pub struct Model {
     pub monitoring_errors: HashMap<Uuid, DeviceError>,
     /// Ongoing and failed changes of routes by receiver.
     pub operations: BTreeMap<Uuid, RouteOperation>,
+    /// Changes of several routes at once that are not completed.
+    pub switches: BTreeMap<Uuid, Switch>,
 }
 
 impl Model {

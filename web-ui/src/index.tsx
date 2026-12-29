@@ -1,6 +1,6 @@
 /* @refresh reload */
-import { A, Navigate, Route, Router } from "@solidjs/router";
-import { Show, type ParentProps } from "solid-js";
+import { A, Navigate, Route, Router, useLocation } from "@solidjs/router";
+import { createEffect, Show, type ParentProps } from "solid-js";
 import { render } from "solid-js/web";
 import Channels from "./Channels";
 import Devices from "./Devices";
@@ -28,12 +28,23 @@ function Status() {
   return (
     <span class="status" role="status" title={state.registry?.error ?? ""}>
       <span class="dot" classList={{ on: ok(), problem: !ok() }} />
-      {text()}
+      <span class="text">{text()}</span>
     </span>
   );
 }
 
 function App(props: ParentProps) {
+  const location = useLocation();
+  let pages!: HTMLElement;
+  // on narrow screens, not all of them are visible
+  createEffect(() => {
+    const path = location.pathname;
+    requestAnimationFrame(() =>
+      [...pages.querySelectorAll("a")]
+        .find((it) => path.startsWith(it.pathname))
+        ?.scrollIntoView({ inline: "center", block: "nearest" }),
+    );
+  });
   const outdated = () => {
     if (!online()) {
       return "The connection to nmouse is lost. What you see may be outdated.";
@@ -50,7 +61,7 @@ function App(props: ParentProps) {
           <img src="/icon.svg" alt="" />
           nmouse
         </A>
-        <nav aria-label="Pages">
+        <nav aria-label="Pages" ref={pages}>
           <A href="/routing">Routing</A>
           <A href="/inputs">Inputs</A>
           <A href="/outputs">Outputs</A>

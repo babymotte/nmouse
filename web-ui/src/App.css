@@ -96,7 +96,6 @@ button.primary {
 header {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 0 1.5rem;
   padding: 0 1rem;
   border-bottom: 1px solid var(--border);
@@ -125,6 +124,7 @@ header nav {
 }
 
 header nav a {
+  flex: none;
   padding: 0.7rem 0.8rem;
   border-bottom: 2px solid transparent;
   color: var(--text-muted);
@@ -144,10 +144,53 @@ header nav a.active {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  min-width: 0;
   margin-left: auto;
   padding: 0.4rem 0;
   color: var(--text-muted);
   font-size: 0.875rem;
+}
+
+.status .dot {
+  flex: none;
+}
+
+.status .text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* the pages get a row of their own, which can be scrolled */
+@media (max-width: 960px) {
+  header {
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    padding: 0.5rem 0;
+  }
+
+  /* instead of wrapping */
+  .status {
+    flex: 1 1 0;
+    justify-content: flex-end;
+  }
+
+  header nav {
+    order: 1;
+    flex: none;
+    box-sizing: border-box;
+    width: calc(100% + 2rem);
+    margin: 0 -1rem;
+    padding: 0 0.2rem;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  header nav a:focus-visible {
+    outline-offset: -2px;
+  }
 }
 
 .banner {

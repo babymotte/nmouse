@@ -12,4 +12,12 @@ at: number | null, state: SwitchState, error: string | null,
 /**
  * The senders by receiver, `null` to disconnect it.
  */
-changes: { [key in string]: string | null }, };
+changes: { [key in string]: string | null }, 
+/**
+ * The devices whose channel mapping is changed afterwards.
+ */
+mappings: Array<string>, 
+/**
+ * The preset it comes from.
+ */
+name: string | null, };

@@ -1020,3 +1020,259 @@ async fn scheduled_changes_can_be_cancelled_and_survive_a_restart() {
     let nmouse = Nmouse::start_in(&registry, nmouse.stop().await).await;
     wait_for_no_switch(&nmouse).await;
 }
+
+async fn save_preset(nmouse: &Nmouse, name: &str) -> (Uuid, String) {
+    let request = nmouse.http.post(nmouse.url("presets"));
+    let (status, body) = nmouse.send(request.json(&json!({ "name": name }))).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    for _ in 0..50 {
+        if let Some(id) = nmouse.preset(name) {
+            return (id, format!("state/presets/{id}"));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the preset was not saved");
+}
+
+/// Everything that a preset shows as different, as a request to change it.
+fn recall(preset: &Value) -> Value {
+    json!({
+        "changes": preset["connectionDifferences"],
+        "mappings": preset["mappingDifferences"],
+        "name": preset["name"]
+    })
+}
+
+fn is_current(preset: Option<&Value>) -> bool {
+    preset.is_some_and(|p| {
+        p["connectionDifferences"] == json!([]) && p["mappingDifferences"] == json!([])
+    })
+}
+
+fn has_differences(connections: usize, mappings: usize) -> impl Fn(Option<&Value>) -> bool {
+    move |preset| {
+        preset.is_some_and(|p| {
+            p["connectionDifferences"].as_array().unwrap().len() == connections
+                && p["mappingDifferences"].as_array().unwrap().len() == mappings
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn presets_are_saved_and_recalled() {
+    let (registry, first, second, nmouse) = two_devices().await;
+    first.add_mapping(4);
+    first.map("speakers", 0, "rx", 1);
+    let mapping_key = format!("state/mappings/{}", first.device);
+    nmouse
+        .wait_for(&mapping_key, |m| {
+            output(m, "speakers").is_some_and(|o| o["map"][0]["channel"] == 1)
+        })
+        .await;
+    nmouse.connect(second.sender, first.receiver, None).await;
+    nmouse.wait_for_route(first.receiver, "connected").await;
+    let (_, key) = save_preset(&nmouse, "Show").await;
+    let preset = nmouse.wait_for(&key, is_current).await.unwrap();
+    assert_eq!(
+        (&preset["receivers"], &preset["mappings"]),
+        (&json!(2), &json!(1))
+    );
+
+    // another connection, a new one and another mapping
+    let changes = [
+        (first.receiver, Some(first.sender)),
+        (second.receiver, Some(first.sender)),
+    ];
+    nmouse.switch(&changes, None).await;
+    first.map("speakers", 0, "rx", 0);
+    first.map("speakers", 1, "rx", 1);
+    let preset = nmouse.wait_for(&key, has_differences(2, 1)).await.unwrap();
+    assert_eq!(preset["skipped"], json!([]));
+    let expected = json!([
+        { "receiverId": first.receiver, "senderId": second.sender },
+        { "receiverId": second.receiver, "senderId": null }
+    ]);
+    for difference in expected.as_array().unwrap() {
+        let differences = preset["connectionDifferences"].as_array().unwrap();
+        assert!(differences.contains(difference), "{preset}");
+    }
+    assert_eq!(
+        preset["mappingDifferences"],
+        json!([{ "deviceId": first.device, "changes": [
+            { "output": "speakers", "channel": 0, "source": { "input": "rx", "channel": 1 } },
+            { "output": "speakers", "channel": 1, "source": null }
+        ] }])
+    );
+
+    // it survives a restart
+    let nmouse = Nmouse::start_in(&registry, nmouse.stop().await).await;
+    let preset = nmouse.wait_for(&key, has_differences(2, 1)).await.unwrap();
+    let request = nmouse.http.post(nmouse.url("switches"));
+    let (status, body) = nmouse.send(request.json(&recall(&preset))).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    nmouse.wait_for(&key, is_current).await;
+
+    // later on
+    first.map("speakers", 1, "rx", 1);
+    let preset = nmouse.wait_for(&key, has_differences(0, 1)).await.unwrap();
+    let mut request = recall(&preset);
+    request["at"] = json!(in_millis(Duration::from_secs(2)));
+    let post = nmouse.http.post(nmouse.url("switches"));
+    let (status, body) = nmouse.send(post.json(&request)).await;
+    assert_eq!(status, NO_CONTENT, "{body}");
+    let (_, switch) = wait_for_switch(&nmouse, "waiting").await;
+    assert_eq!(switch["name"], "Show");
+    assert_eq!(switch["mappings"], json!([first.device]));
+    nmouse.wait_for(&key, is_current).await;
+    wait_for_no_switch(&nmouse).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn presets_are_managed() {
+    let (_registry, first, second, nmouse) = two_devices().await;
+    nmouse.connect(first.sender, first.receiver, None).await;
+    nmouse.wait_for_route(first.receiver, "connected").await;
+    let (id, key) = save_preset(&nmouse, " Show ").await;
+    let url = nmouse.url(&format!("presets/{id}"));
+    let invalid = StatusCode::UNPROCESSABLE_ENTITY;
+    for (name, devices) in [
+        ("Show", None),
+        (" ", None),
+        ("None", Some(Vec::<Uuid>::new())),
+    ] {
+        let mut body = json!({ "name": name });
+        if let Some(devices) = devices {
+            body["deviceIds"] = json!(devices);
+        }
+        let request = nmouse.http.post(nmouse.url("presets")).json(&body);
+        assert_eq!(nmouse.send(request).await.0, invalid, "{name}");
+    }
+
+    // only of some devices, which stays so when overwriting it
+    let body = json!({ "name": "Part", "deviceIds": [second.device] });
+    let request = nmouse.http.post(nmouse.url("presets")).json(&body);
+    assert_eq!(nmouse.send(request).await.0, NO_CONTENT);
+    let request = nmouse.http.patch(&url).json(&json!({ "name": "Part" }));
+    assert_eq!(nmouse.send(request).await.0, invalid);
+    let request = nmouse.http.patch(&url).json(&json!({ "name": "Concert" }));
+    assert_eq!(nmouse.send(request).await.0, NO_CONTENT);
+    nmouse
+        .wait_for(&key, |p| p.is_some_and(|p| p["name"] == "Concert"))
+        .await;
+    let part = nmouse.preset("Part").unwrap();
+    nmouse.connect(first.sender, second.receiver, None).await;
+    nmouse.wait_for_route(second.receiver, "connected").await;
+    let part_key = format!("state/presets/{part}");
+    nmouse.wait_for(&part_key, has_differences(1, 0)).await;
+    let overwrite = nmouse.url(&format!("presets/{part}/overwrite"));
+    assert_eq!(nmouse.send(nmouse.http.post(overwrite)).await.0, NO_CONTENT);
+    let preset = nmouse.wait_for(&part_key, is_current).await.unwrap();
+    assert_eq!(preset["receivers"], 1);
+
+    assert_eq!(nmouse.send(nmouse.http.delete(&url)).await.0, NO_CONTENT);
+    nmouse.wait_for(&key, |p| p.is_none()).await;
+    let (status, _) = nmouse.send(nmouse.http.delete(&url)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_can_not_be_recalled_is_left_alone() {
+    let (registry, first, second, nmouse) = two_devices().await;
+    nmouse.connect(second.sender, first.receiver, None).await;
+    nmouse.wait_for_route(first.receiver, "connected").await;
+    second.activate(second.receiver, json!({ "master_enable": true }));
+    nmouse.wait_for_route(second.receiver, "external").await;
+    let (_, key) = save_preset(&nmouse, "Show").await;
+    let skips = |count: usize, reason: &'static str| {
+        move |preset: Option<&Value>| {
+            is_current(preset)
+                && preset.is_some_and(|p| {
+                    let skipped = p["skipped"].as_array().unwrap();
+                    skipped.len() == count
+                        && skipped
+                            .iter()
+                            .any(|s| s["reason"].as_str().unwrap().contains(reason))
+                })
+        }
+    };
+    let preset = nmouse.wait_for(&key, skips(1, "received something")).await;
+    assert_eq!(preset.unwrap()["skipped"][0]["name"], "in @ second");
+
+    // the other one now receives something that couldn't be restored
+    let nothing = json!({ "sender_id": null });
+    first.activate(first.receiver, nothing);
+    nmouse.wait_for(&key, skips(2, "receives something")).await;
+    first.activate(
+        first.receiver,
+        json!({ "master_enable": false, "sender_id": null }),
+    );
+    nmouse.wait_for(&key, has_differences(1, 0)).await;
+    registry.remove("senders", second.sender);
+    nmouse
+        .wait_for(&key, skips(2, "out @ second is not available"))
+        .await;
+    registry.remove("receivers", first.receiver);
+    nmouse.wait_for(&key, skips(2, "It is not available")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_changes_are_reported() {
+    let (_registry, first, second, nmouse) = two_devices().await;
+    first.add_mapping(4);
+    let key = format!("state/mappings/{}", first.device);
+    nmouse
+        .wait_for(&key, |m| output(m, "speakers").is_some())
+        .await;
+    let post = async |body: Value| {
+        nmouse
+            .send(nmouse.http.post(nmouse.url("switches")).json(&body))
+            .await
+    };
+    let mapping = |input: &str| {
+        json!([{ "deviceId": first.device, "changes": [
+            { "output": "speakers", "channel": 0, "source": { "input": input, "channel": 0 } }
+        ] }])
+    };
+
+    // no mapping without the connections
+    second.state.behaviour.lock().unwrap().error = Some("Broken".into());
+    let both = json!([
+        { "receiverId": first.receiver, "senderId": first.sender },
+        { "receiverId": second.receiver, "senderId": first.sender }
+    ]);
+    let before = first.patches().len();
+    let (_, body) = post(json!({ "changes": both, "mappings": mapping("rx") })).await;
+    assert_eq!(body["code"], "switch");
+    assert_eq!(first.patches().len(), before);
+
+    // one by one, what works is changed
+    let request = json!({ "changes": both, "mappings": mapping("rx"), "oneByOne": true });
+    let (_, body) = post(request).await;
+    assert_eq!(body["code"], "incomplete");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("in @ second") && message.contains("Broken"));
+    assert!(!message.contains("in @ first"), "{message}");
+    nmouse.wait_for_route(first.receiver, "connected").await;
+    assert!(requested_times(&first).is_empty());
+    nmouse
+        .wait_for(&key, |m| {
+            output(m, "speakers").is_some_and(|o| o["map"][0]["input"] == "rx")
+        })
+        .await;
+
+    // the connections are kept if a mapping fails
+    let disconnect = json!([{ "receiverId": first.receiver, "senderId": null }]);
+    let request = json!({
+        "changes": disconnect, "mappings": mapping("nothing"),
+        "at": in_millis(Duration::from_secs(3))
+    });
+    assert_eq!(post(request).await.0, NO_CONTENT);
+    let (id, switch) = wait_for_switch(&nmouse, "incomplete").await;
+    let error = switch["error"].as_str().unwrap();
+    assert!(error.contains("Channel mapping of first"), "{error}");
+    let route = format!("state/routes/{}", first.receiver);
+    nmouse.wait_for(&route, |r| r.is_none()).await;
+    let url = nmouse.url(&format!("switches/{id}"));
+    assert_eq!(nmouse.send(nmouse.http.delete(url)).await.0, NO_CONTENT);
+    wait_for_no_switch(&nmouse).await;
+}

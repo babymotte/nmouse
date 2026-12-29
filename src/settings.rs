@@ -3,8 +3,10 @@
 use crate::{
     connection::{restore::Routes, switch::Plan},
     keys,
+    presets::Preset,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use tokio::sync::watch;
 use tracing::{error, warn};
 use ts_rs::TS;
@@ -98,17 +100,51 @@ impl SettingsStore {
         }
     }
 
-    pub async fn load_switches(&self) -> Vec<(Uuid, Plan)> {
-        match self.wb.pget::<Plan>(format!("{}/?", keys::SWITCHES)).await {
-            Ok(plans) => plans
+    /// Loads what is stored by ID.
+    async fn load_all<T: DeserializeOwned>(&self, key: &str, name: &str) -> Vec<(Uuid, T)> {
+        match self.wb.pget::<Value>(format!("{key}/?")).await {
+            Ok(all) => all
                 .into_iter()
-                .filter_map(|it| Some((it.key.rsplit('/').next()?.parse().ok()?, it.value)))
+                .filter_map(|it| {
+                    let id = it.key.rsplit('/').next()?.parse().ok()?;
+                    // a single one that can't be read must not affect the others
+                    match serde_json::from_value(it.value) {
+                        Ok(value) => Some((id, value)),
+                        Err(e) => {
+                            error!("Could not read {}: {e}", it.key);
+                            None
+                        }
+                    }
+                })
                 .collect(),
             Err(e) => {
-                error!("Could not load the scheduled changes: {e}");
+                error!("Could not load the {name}: {e}");
                 Vec::new()
             }
         }
+    }
+
+    pub async fn load_switches(&self) -> Vec<(Uuid, Plan)> {
+        self.load_all(keys::SWITCHES, "scheduled changes").await
+    }
+
+    pub async fn load_presets(&self) -> Vec<(Uuid, Preset)> {
+        self.load_all(keys::PRESETS, "presets").await
+    }
+
+    pub async fn save_preset(&self, id: Uuid, preset: &Preset) -> Result<(), String> {
+        self.wb
+            .set(format!("{}/{id}", keys::PRESETS), preset)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn remove_preset(&self, id: Uuid) -> Result<(), String> {
+        self.wb
+            .delete_generic(format!("{}/{id}", keys::PRESETS))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub async fn save_switch(&self, id: Uuid, plan: &Plan) -> Result<(), String> {

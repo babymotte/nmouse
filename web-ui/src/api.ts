@@ -4,6 +4,7 @@ import type { ConnectionRequest } from "./types/ConnectionRequest";
 import type { MappingRequest } from "./types/MappingRequest";
 import type { SenderRequest } from "./types/SenderRequest";
 import type { Session } from "./types/Session";
+import type { PresetRequest } from "./types/PresetRequest";
 import type { SwitchRequest } from "./types/SwitchRequest";
 import type { Settings } from "./types/Settings";
 
@@ -60,6 +61,19 @@ export const switchConnections = (change: SwitchRequest) =>
 /** Cancels a scheduled change or dismisses one that failed. */
 export const cancelSwitch = (id: string) =>
   request("DELETE", `switches/${id}`);
+
+/** Saves the current state. */
+export const savePreset = (preset: PresetRequest) =>
+  request("POST", "presets", preset);
+
+export const renamePreset = (id: string, name: string) =>
+  request("PATCH", `presets/${id}`, { name });
+
+/** Replaces the content of a preset by the current state. */
+export const overwritePreset = (id: string) =>
+  request("POST", `presets/${id}/overwrite`);
+
+export const deletePreset = (id: string) => request("DELETE", `presets/${id}`);
 
 export const changeSender = (id: string, change: SenderRequest) =>
   request("PATCH", `senders/${id}`, change);

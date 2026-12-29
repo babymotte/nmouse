@@ -5,6 +5,7 @@ pub mod config;
 pub mod connection;
 pub mod keys;
 pub mod model;
+pub mod presets;
 pub mod publish;
 pub mod registry;
 pub mod rest;
@@ -23,6 +24,7 @@ use crate::{
         switch::Switcher,
     },
     model::SharedModel,
+    presets::Presets,
     registry::discovery::RegistrySettings,
     settings::{Settings, SettingsStore},
 };
@@ -86,14 +88,16 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
     let settings = SettingsStore::load(wb.clone()).await;
     let (model, changes) = SharedModel::new();
     let router = Router::new(model.clone(), client.clone(), settings.subscribe());
+    let presets = Presets::load(model.clone(), settings.clone()).await;
+    let mapper = Mapper::new(model.clone(), client.clone());
     let switcher = Switcher::load(
         subsys.clone(),
         model.clone(),
         router.clone(),
+        mapper.clone(),
         settings.clone(),
     )
     .await;
-    let mapper = Mapper::new(model.clone(), client.clone());
     let monitors = Monitors::new(model.clone());
 
     macro_rules! spawn {
@@ -181,6 +185,7 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
         router,
         mapper,
         switcher,
+        presets,
         monitors,
         settings,
         tokens,

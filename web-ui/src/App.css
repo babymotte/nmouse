@@ -738,6 +738,107 @@ fieldset p {
   min-width: 0;
 }
 
+/* Presets */
+
+.presets {
+  display: grid;
+  gap: 0.75rem;
+  align-content: start;
+  box-sizing: border-box;
+  height: 100%;
+  padding: 1rem 1.5rem 2rem;
+  overflow: auto;
+}
+
+.presets > button {
+  justify-self: start;
+}
+
+.presets > .card {
+  max-width: 60rem;
+}
+
+.preset-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+}
+
+.preset-header > div:first-child {
+  flex: 1 1 16rem;
+}
+
+.preset h2,
+.preset-header p {
+  margin: 0;
+}
+
+.preset h2 {
+  font-size: 1.1rem;
+}
+
+.preset-header p {
+  font-size: 0.875rem;
+}
+
+.preset-header form {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.recall {
+  margin-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.recall h3 {
+  margin: 0.9rem 0 0.3rem;
+  font-size: 0.95rem;
+}
+
+.recall ul {
+  margin: 0.2rem 0;
+  padding-left: 1.7rem;
+  font-size: 0.875rem;
+}
+
+.recall details {
+  margin-left: 1.7rem;
+  font-size: 0.875rem;
+}
+
+.presets .row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.1rem 0;
+}
+
+.presets .heading-row {
+  margin-top: 0.8rem;
+}
+
+.heading-row .faint {
+  display: block;
+  font-size: 0.875rem;
+}
+
+.recall .actions,
+.recall .actions form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.recall .actions {
+  margin-top: 1rem;
+}
+
+.save fieldset {
+  margin: 0.8rem 0;
+}
+
 /* Feedback */
 
 .messages {

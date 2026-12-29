@@ -9,3 +9,4 @@ pub const SETTINGS: &str = "nmouse/config/settings";
 pub const ROUTES: &str = "nmouse/config/routes";
 /// Changes of connections that are to be made later on.
 pub const SWITCHES: &str = "nmouse/config/switches";
+pub const PRESETS: &str = "nmouse/config/presets";

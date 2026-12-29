@@ -9,11 +9,60 @@ use super::{
 use crate::model::{Device, Model, SharedModel};
 use nmos_rs::{
     common::TaiTimestamp,
-    is_08::v1_0::{ActivationRequest, ConstraintError, Io, MapActivationRequest, MapEntries},
+    is_08::v1_0::{
+        ActivationRequest, ConstraintError, Io, MapActivationRequest, MapEntries, MapEntry,
+    },
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info};
+use ts_rs::TS;
 use uuid::Uuid;
+
+/// What a channel of an output is to get.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../web-ui/src/types/")]
+pub struct ChannelChange {
+    output: String,
+    channel: u32,
+    /// What the channel is to get, `null` for nothing.
+    source: Option<ChannelSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../web-ui/src/types/")]
+pub struct ChannelSource {
+    input: String,
+    channel: u32,
+}
+
+impl ChannelChange {
+    pub fn new(output: &str, channel: u32, entry: &MapEntry) -> Self {
+        Self {
+            output: output.to_owned(),
+            channel,
+            source: entry.source.as_ref().map(|source| ChannelSource {
+                input: source.input.clone(),
+                channel: source.channel_index,
+            }),
+        }
+    }
+
+    pub fn entries(changes: Vec<Self>) -> MapEntries {
+        let mut entries = MapEntries::new();
+        for change in changes {
+            let entry = match change.source {
+                Some(source) => MapEntry::routed(source.input, source.channel),
+                None => MapEntry::unrouted(),
+            };
+            let channels = entries.entry(change.output).or_default();
+            channels.insert(change.channel, entry);
+        }
+        entries
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mapping {
@@ -251,7 +300,6 @@ fn check(request: &MapActivationRequest, current: &MappingState) -> Result<(), R
 #[cfg(test)]
 mod test {
     use super::*;
-    use nmos_rs::is_08::v1_0::MapEntry;
     use serde_json::json;
 
     /// An input with two pairs of channels and an output with four channels.

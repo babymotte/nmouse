@@ -982,6 +982,15 @@ impl Nmouse {
             .cloned()
     }
 
+    pub fn preset(&self, name: &str) -> Option<Uuid> {
+        let state = self.state.lock().unwrap();
+        let mut presets = state.iter().filter_map(|(key, value)| {
+            let id = key.strip_prefix("nmouse/state/presets/")?;
+            (value["name"] == name.trim()).then(|| id.parse().unwrap())
+        });
+        presets.next()
+    }
+
     /// The connections that are to be switched together.
     pub fn switches(&self) -> Vec<(Uuid, Value)> {
         let state = self.state.lock().unwrap();

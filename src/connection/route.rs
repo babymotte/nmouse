@@ -97,6 +97,11 @@ pub enum RouteError {
     /// Why several connections were not switched together.
     #[error("{0}")]
     Switch(String),
+    /// Several changes of which only some were made.
+    #[error("{0}")]
+    Incomplete(String),
+    #[error("It could not be stored: {0}")]
+    Storage(String),
     #[error("{0}")]
     Device(#[from] DeviceError),
 }

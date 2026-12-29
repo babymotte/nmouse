@@ -4,12 +4,13 @@ use crate::{
     auth::Tokens,
     connection::{
         client::DeviceError,
-        mapping::Mapper,
+        mapping::{ChannelChange, Mapper},
         monitor::Monitors,
         route::{LegChange, RouteError, Router},
-        switch::{Changes, Plan, Switcher},
+        switch::{Plan, Switcher},
     },
     model::{Kind, SharedModel},
+    presets::Presets,
     settings::{Settings, SettingsStore},
 };
 use axum::{
@@ -19,11 +20,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
-use nmos_rs::is_08::v1_0::{MapEntries, MapEntry};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::net::Ipv4Addr;
+use std::{collections::BTreeSet, net::Ipv4Addr};
 use ts_rs::TS;
 use uuid::Uuid;
 
@@ -33,6 +33,7 @@ pub struct Api {
     pub router: Router,
     pub mapper: Mapper,
     pub switcher: Switcher,
+    pub presets: Presets,
     pub monitors: Monitors,
     pub settings: SettingsStore,
     pub tokens: Tokens,
@@ -69,6 +70,8 @@ impl From<RouteError> for ApiError {
             RouteError::Constraint(_) => (StatusCode::UNPROCESSABLE_ENTITY, "constraint"),
             RouteError::Invalid(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
             RouteError::Switch(_) => (StatusCode::BAD_GATEWAY, "switch"),
+            RouteError::Incomplete(_) => (StatusCode::BAD_GATEWAY, "incomplete"),
+            RouteError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             RouteError::Device(DeviceError::Unreachable(_)) => {
                 (StatusCode::GATEWAY_TIMEOUT, "device_unreachable")
             }
@@ -105,12 +108,15 @@ pub struct ConnectionRequest {
     enable_sender: Option<bool>,
 }
 
-/// Changes several connections at exactly the same time.
+/// Changes several connections at exactly the same time, and channel mappings right after.
 #[derive(Debug, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, export_to = "../web-ui/src/types/")]
 pub struct SwitchRequest {
     changes: Vec<ConnectionChange>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<DeviceMapping>>")]
+    mappings: Vec<DeviceMapping>,
     /// In milliseconds since the UNIX epoch. As soon as possible if missing.
     #[serde(default)]
     #[ts(optional, type = "number")]
@@ -119,6 +125,14 @@ pub struct SwitchRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<bool>")]
     enable_senders: bool,
+    /// Changes one connection after the other. Those that fail don't affect the others.
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    one_by_one: bool,
+    /// The preset it comes from.
+    #[serde(default)]
+    #[ts(optional)]
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -162,22 +176,32 @@ pub struct MappingRequest {
     changes: Vec<ChannelChange>,
 }
 
+/// The channels of a device to map.
 #[derive(Debug, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, export_to = "../web-ui/src/types/")]
-pub struct ChannelChange {
-    output: String,
-    channel: u32,
-    /// What the channel is to get, `null` for nothing.
-    source: Option<ChannelSource>,
+pub struct DeviceMapping {
+    device_id: Uuid,
+    changes: Vec<ChannelChange>,
+}
+
+/// Saves the current state as a preset.
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../web-ui/src/types/")]
+pub struct PresetRequest {
+    name: String,
+    /// All if missing.
+    #[serde(default)]
+    #[ts(optional)]
+    device_ids: Option<BTreeSet<Uuid>>,
 }
 
 #[derive(Debug, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, export_to = "../web-ui/src/types/")]
-pub struct ChannelSource {
-    input: String,
-    channel: u32,
+pub struct PresetChange {
+    name: String,
 }
 
 /// The web UI. `build.rs` makes sure that the folder exists.
@@ -192,6 +216,12 @@ pub fn routes(api: Api) -> HttpRouter {
         .route("/api/v1/connections/{receiver}", delete(disconnect))
         .route("/api/v1/switches", post(switch))
         .route("/api/v1/switches/{id}", delete(cancel_switch))
+        .route("/api/v1/presets", post(save_preset))
+        .route(
+            "/api/v1/presets/{id}",
+            patch(change_preset).delete(delete_preset),
+        )
+        .route("/api/v1/presets/{id}/overwrite", post(overwrite_preset))
         .route("/api/v1/senders/{id}", patch(change_sender))
         .route("/api/v1/devices/{id}/mapping", post(change_mapping))
         .route(
@@ -239,26 +269,43 @@ async fn disconnect(State(api): State<Api>, Path(receiver): Path<Uuid>) -> Resul
 }
 
 async fn switch(State(api): State<Api>, Json(request): Json<SwitchRequest>) -> Result<StatusCode> {
-    let changes: Changes = request
-        .changes
-        .into_iter()
-        .map(|change| (change.receiver_id, change.sender_id))
-        .collect();
-    let enable_senders = request.enable_senders;
-    finish(async move {
-        match request.at {
-            None => api.switcher.switch(changes, enable_senders).await,
-            Some(at) => {
-                let plan = Plan {
-                    at,
-                    changes,
-                    enable_senders,
-                };
-                api.switcher.schedule(plan).await
-            }
-        }
-    })
-    .await
+    let changes = request.changes.into_iter();
+    let mappings = request.mappings.into_iter();
+    let plan = Plan {
+        at: request.at,
+        changes: changes.map(|it| (it.receiver_id, it.sender_id)).collect(),
+        mappings: mappings
+            .map(|it| (it.device_id, ChannelChange::entries(it.changes)))
+            .collect(),
+        enable_senders: request.enable_senders,
+        one_by_one: request.one_by_one,
+        name: request.name,
+    };
+    finish(async move { api.switcher.start(plan).await }).await
+}
+
+async fn save_preset(
+    State(api): State<Api>,
+    Json(request): Json<PresetRequest>,
+) -> Result<StatusCode> {
+    finish(async move { api.presets.save(&request.name, request.device_ids).await }).await
+}
+
+async fn change_preset(
+    State(api): State<Api>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<PresetChange>,
+) -> Result<StatusCode> {
+    finish(async move { api.presets.rename(id, &request.name).await }).await
+}
+
+/// Replaces its content by the current state.
+async fn overwrite_preset(State(api): State<Api>, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    finish(async move { api.presets.overwrite(id).await }).await
+}
+
+async fn delete_preset(State(api): State<Api>, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    finish(async move { api.presets.delete(id).await }).await
 }
 
 async fn cancel_switch(State(api): State<Api>, Path(id): Path<Uuid>) -> Result<StatusCode> {
@@ -286,15 +333,7 @@ async fn change_mapping(
     Path(device): Path<Uuid>,
     Json(request): Json<MappingRequest>,
 ) -> Result<StatusCode> {
-    let mut changes = MapEntries::new();
-    for change in request.changes {
-        let entry = match change.source {
-            Some(source) => MapEntry::routed(source.input, source.channel),
-            None => MapEntry::unrouted(),
-        };
-        let channels = changes.entry(change.output).or_default();
-        channels.insert(change.channel, entry);
-    }
+    let changes = ChannelChange::entries(request.changes);
     finish(async move { api.mapper.change(device, changes).await }).await
 }
 

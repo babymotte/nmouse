@@ -9,6 +9,7 @@ use crate::connection::{
     client::DeviceError, endpoint::Endpoint, mapping::Mapping, monitor::Status,
     route::RouteOperation, switch::Switch,
 };
+use crate::presets::Preset;
 use nmos_rs::common::ApiVersion;
 use serde_json::Value;
 use std::{
@@ -83,6 +84,7 @@ pub struct Model {
     pub operations: BTreeMap<Uuid, RouteOperation>,
     /// Changes of several routes at once that are not completed.
     pub switches: BTreeMap<Uuid, Switch>,
+    pub presets: BTreeMap<Uuid, Preset>,
 }
 
 impl Model {

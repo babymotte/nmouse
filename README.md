@@ -10,6 +10,9 @@ defined (BCP-002-01).
 Several connections can be switched at exactly the same time, now or at a given time. If one of the
 devices refuses, none of them is switched.
 
+Presets keep the connections and channel mappings of all or some devices. Recalling one first shows
+what would change.
+
 For devices that offer channel mapping (IS-08), it also shows and changes which input channels their
 output channels get: the inputs page has the channels a device uses itself, usually those of its
 receivers, and the outputs page the ones it sends.
@@ -67,8 +70,10 @@ registry can be changed in the preferences of the web UI.
 - Only RTP multicast can be routed. Other senders and receivers are listed.
 - Authorization (IS-10) is not supported.
 - Connections that are switched together need devices that support scheduled activations (IS-05) and
-  whose clocks are right. nmouse has to be running at the scheduled time. Channel mappings can't be
-  switched together.
+  whose clocks are right. nmouse has to be running at the scheduled time. The channel mappings of a
+  preset are changed right after the connections, not at the same time.
+- Presets don't include receivers of streams that are not in the registry. They identify senders and
+  receivers by their ID, which some devices change when one is deleted and created again.
 - Changes of a channel mapping by others show up if the device reports them to the registry. IS-08
   doesn't require that for outputs without a source. The inputs and outputs pages have a button to
   refresh.

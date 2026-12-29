@@ -12,6 +12,7 @@ use crate::{
     },
     keys,
     model::{Kind, Model, Receiver, Sender, SharedModel, store::Entry},
+    presets::{ConnectionDifference, MappingDifference, Preset, Skipped},
 };
 use nmos_rs::{
     bcp_002_01::v1_0::{GroupHint, GroupId, GroupScope},
@@ -125,6 +126,8 @@ view! {
         Scheduled,
         /// Nothing was changed.
         Failed,
+        /// Only a part was changed.
+        Incomplete,
     }
 }
 
@@ -139,6 +142,29 @@ view! {
         pub error: Option<String>,
         /// The senders by receiver, `null` to disconnect it.
         pub changes: BTreeMap<Uuid, Option<Uuid>>,
+        /// The devices whose channel mapping is changed afterwards.
+        pub mappings: Vec<Uuid>,
+        /// The preset it comes from.
+        pub name: Option<String>,
+    }
+}
+
+view! {
+    /// A preset and how the current state differs from it.
+    pub struct PresetView {
+        pub id: Uuid,
+        pub name: String,
+        /// In milliseconds since the UNIX epoch.
+        #[ts(type = "number")]
+        pub saved_at: u64,
+        /// The number of receivers it contains.
+        pub receivers: usize,
+        /// The number of channel mappings it contains.
+        pub mappings: usize,
+        pub connection_differences: Vec<ConnectionDifference>,
+        pub mapping_differences: Vec<MappingDifference>,
+        /// What can't be recalled.
+        pub skipped: Vec<Skipped>,
     }
 }
 
@@ -524,6 +550,22 @@ fn receiver_view(
     }
 }
 
+/// Whether the sender changed its address since the receiver was connected.
+pub fn is_outdated(model: &Model, receiver: &Receiver) -> bool {
+    let is_stale = |sender: Uuid| {
+        // an inactive sender doesn't necessarily know its address
+        if is_inactive(model, sender) {
+            return None;
+        }
+        let version = model.senders.get(&sender)?.data.core.version;
+        let sender = current_endpoint(model, sender, version)?;
+        let receiver = current_endpoint(model, receiver.core.id, receiver.core.version)?;
+        Some(is_stale(sender, receiver))
+    };
+    let sender = receiver.connected_to();
+    sender.and_then(is_stale).unwrap_or(false)
+}
+
 fn route_view(model: &Model, receiver: &Receiver) -> Option<RouteView> {
     let id = receiver.core.id;
     let sender_id = receiver.connected_to();
@@ -539,22 +581,13 @@ fn route_view(model: &Model, receiver: &Receiver) -> Option<RouteView> {
             _ => (RouteState::External, None),
         },
     };
-    let stale = sender_id
-        .and_then(|sender| {
-            let sender =
-                current_endpoint(model, sender, model.senders.get(&sender)?.data.core.version)?;
-            let receiver = current_endpoint(model, id, receiver.core.version)?;
-            Some(is_stale(sender, receiver))
-        })
-        .unwrap_or(false);
     Some(RouteView {
         receiver_id: id,
         sender_id,
         target_id: operation.and_then(|o| o.target),
         state,
         error,
-        // an inactive sender doesn't necessarily know its address
-        stale: stale && !sender_id.is_some_and(|sender| is_inactive(model, sender)),
+        stale: is_outdated(model, receiver),
     })
 }
 
@@ -666,6 +699,10 @@ fn views(model: &Model) -> Views {
         let view = switch_view(*id, switch);
         add(format!("switches/{id}"), serde_json::to_value(view));
     }
+    for (id, preset) in &model.presets {
+        let view = preset_view(model, *id, preset);
+        add(format!("presets/{id}"), serde_json::to_value(view));
+    }
     for (id, status) in &model.statuses {
         if model.senders.contains_key(id) || model.receivers.contains_key(id) {
             let view = status_view(*id, status);
@@ -696,13 +733,30 @@ fn switch_view(id: Uuid, switch: &Switch) -> SwitchView {
         SwitchPhase::Preparing => (SwitchState::Preparing, None),
         SwitchPhase::Scheduled => (SwitchState::Scheduled, None),
         SwitchPhase::Failed(e) => (SwitchState::Failed, Some(e.clone())),
+        SwitchPhase::Incomplete(e) => (SwitchState::Incomplete, Some(e.clone())),
     };
     SwitchView {
         id,
-        at: switch.at,
+        at: switch.plan.at,
         state,
         error,
-        changes: switch.changes.clone(),
+        changes: switch.plan.changes.clone(),
+        mappings: switch.plan.mappings.keys().copied().collect(),
+        name: switch.plan.name.clone(),
+    }
+}
+
+fn preset_view(model: &Model, id: Uuid, preset: &Preset) -> PresetView {
+    let differences = preset.differences(model);
+    PresetView {
+        id,
+        name: preset.name.clone(),
+        saved_at: preset.saved_at,
+        receivers: preset.receivers.len(),
+        mappings: preset.mappings.len(),
+        connection_differences: differences.connections,
+        mapping_differences: differences.mappings,
+        skipped: differences.skipped,
     }
 }
 

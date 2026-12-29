@@ -8,6 +8,7 @@ import { Feedback } from "./feedback";
 import "./index.css";
 import "./App.css";
 import Preferences from "./Preferences";
+import Presets from "./Presets";
 import Routing from "./Routing";
 import { online, start, state } from "./state";
 import { ThemeApplier } from "./theme";
@@ -53,6 +54,7 @@ function App(props: ParentProps) {
           <A href="/routing">Routing</A>
           <A href="/inputs">Inputs</A>
           <A href="/outputs">Outputs</A>
+          <A href="/presets">Presets</A>
           <A href="/devices">Devices</A>
           <A href="/preferences">Preferences</A>
         </nav>
@@ -87,6 +89,7 @@ render(
           path="/outputs/:id?"
           component={() => <Channels direction="outputs" />}
         />
+        <Route path="/presets" component={Presets} />
         <Route path="/devices/:id?" component={Devices} />
         <Route path="/preferences" component={Preferences} />
         <Route path="*" component={() => <Navigate href="/routing" />} />

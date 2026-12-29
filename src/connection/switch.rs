@@ -1,11 +1,12 @@
 //! Changes the connections of several receivers at exactly the same time, by means of scheduled
-//! activations (IS-05). Either all of them are changed or none.
+//! activations (IS-05). Either all of them are changed or none. Channel mappings can follow.
 //!
 //! Devices only get to know about a change shortly before, because they don't accept others until
 //! then, and IS-05 doesn't intend activations to be scheduled far in the future.
 
 use super::{
     client::DeviceError,
+    mapping::Mapper,
     route::{RouteError, Router},
 };
 use crate::{
@@ -16,6 +17,7 @@ use futures_util::future::join_all;
 use nmos_rs::{
     common::TaiTimestamp,
     is_05::v1_1::{ActivationRequest, ReceiverPatch},
+    is_08::v1_0::MapEntries,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -41,6 +43,10 @@ const MARGIN_PER_RECEIVER: Duration = Duration::from_millis(50);
 /// How long before the time all devices must have accepted the change. Otherwise it is withdrawn,
 /// which has to happen before the first ones make it.
 const WITHDRAWAL: Duration = Duration::from_millis(500);
+/// How often to try to change a mapping. A device may need a moment to know the channels of what its
+/// receivers have just been connected to.
+const MAPPING_ATTEMPTS: u32 = 5;
+const MAPPING_INTERVAL: Duration = Duration::from_millis(500);
 /// Clocks can be changed while waiting.
 const MAX_SLEEP: Duration = Duration::from_secs(30);
 /// How long to wait for a cancelled change to be withdrawn.
@@ -53,21 +59,40 @@ const MAX_CLOCK_ERROR: f64 = 1.0;
 /// The senders to connect to by receiver, `None` to disconnect.
 pub type Changes = BTreeMap<Uuid, Option<Uuid>>;
 
-/// A change that is to be made later on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What to change, and when. It is stored if it is to happen later on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Plan {
-    /// Milliseconds since the UNIX epoch.
-    pub at: u64,
+    /// Milliseconds since the UNIX epoch, `None` if it is to happen as soon as possible.
+    pub at: Option<u64>,
     pub changes: Changes,
+    /// The channels to map by device. This happens right after changing the connections, because
+    /// the channels of an input may depend on them.
+    #[serde(default)]
+    pub mappings: BTreeMap<Uuid, MapEntries>,
     /// Whether to enable inactive senders, regardless of the settings.
     pub enable_senders: bool,
+    /// Changes one connection after the other, for devices that don't support scheduled
+    /// activations. Those that fail don't affect the others.
+    #[serde(default)]
+    pub one_by_one: bool,
+    /// The preset it comes from.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl Plan {
+    fn time(&self) -> Option<SystemTime> {
+        Some(UNIX_EPOCH + Duration::from_millis(self.at?))
+    }
+
+    fn is_simultaneous(&self) -> bool {
+        !self.one_by_one && !self.changes.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switch {
-    /// Milliseconds since the UNIX epoch, `None` if it is to happen as soon as possible.
-    pub at: Option<u64>,
-    pub changes: Changes,
+    pub plan: Plan,
     pub phase: SwitchPhase,
 }
 
@@ -78,6 +103,8 @@ pub enum SwitchPhase {
     /// All devices have accepted it.
     Scheduled,
     Failed(String),
+    /// Only some of the changes were made.
+    Incomplete(String),
 }
 
 /// What to send to a receiver.
@@ -99,6 +126,7 @@ pub struct Switcher {
     subsys: Subsystem,
     model: SharedModel,
     router: Router,
+    mapper: Mapper,
     store: SettingsStore,
     /// Tells those that are not completed to stop.
     cancellations: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
@@ -122,6 +150,16 @@ async fn sleep_until(time: SystemTime) {
     }
 }
 
+/// The result if the rest of the changes was cancelled.
+fn too_late(has_changed: bool) -> Result<(), RouteError> {
+    if has_changed {
+        let message = "It was cancelled too late, some connections had already been changed.";
+        Err(RouteError::Incomplete(message.to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
 async fn cancelled(cancellation: &mut watch::Receiver<bool>) {
     if cancellation.wait_for(|cancelled| *cancelled).await.is_err() {
         std::future::pending().await
@@ -134,34 +172,33 @@ impl Switcher {
         subsys: Subsystem,
         model: SharedModel,
         router: Router,
+        mapper: Mapper,
         store: SettingsStore,
     ) -> Self {
         let switcher = Self {
             subsys,
             model,
             router,
+            mapper,
             store,
             cancellations: Arc::default(),
         };
         for (id, plan) in switcher.store.load_switches().await {
-            if plan.at > millis(SystemTime::now()) {
+            if plan.at.is_some_and(|at| at > millis(SystemTime::now())) {
                 switcher.wait(id, plan);
             } else {
                 warn!("Connections were to be switched while nmouse was not running.");
                 switcher.store.remove_switch(id).await;
                 let error = "nmouse was not running at that time.".to_owned();
-                switcher.show(id, Some(plan.at), &plan.changes, SwitchPhase::Failed(error));
+                switcher.show(id, &plan, SwitchPhase::Failed(error));
             }
         }
         switcher
     }
 
-    fn show(&self, id: Uuid, at: Option<u64>, changes: &Changes, phase: SwitchPhase) {
-        let switch = Switch {
-            at,
-            changes: changes.clone(),
-            phase,
-        };
+    fn show(&self, id: Uuid, plan: &Plan, phase: SwitchPhase) {
+        let plan = plan.clone();
+        let switch = Switch { plan, phase };
         self.model.update(|m| m.switches.insert(id, switch));
     }
 
@@ -182,13 +219,22 @@ impl Switcher {
     }
 
     /// Finds the mistakes that can be found without asking the devices.
-    fn check(&self, changes: &Changes, enable_senders: bool) -> Result<(), RouteError> {
-        if changes.is_empty() {
+    fn check(&self, plan: &Plan) -> Result<(), RouteError> {
+        if plan.changes.is_empty() && plan.mappings.is_empty() {
             return Err(RouteError::Invalid("There is nothing to switch.".into()));
         }
-        let enable = enable_senders.then_some(true);
+        let model = self.model.read();
+        if plan
+            .mappings
+            .keys()
+            .any(|id| !model.devices.contains_key(id))
+        {
+            return Err(RouteError::NotFound("device"));
+        }
+        drop(model);
+        let enable = plan.enable_senders.then_some(true);
         let mut inactive = false;
-        for (receiver, sender) in changes {
+        for (receiver, sender) in &plan.changes {
             match self.router.check(*sender, *receiver, enable) {
                 Ok(_) => {}
                 Err(RouteError::SenderInactive) => inactive = true,
@@ -214,79 +260,134 @@ impl Switcher {
         format!("{name}: {error}")
     }
 
-    /// Changes all of the connections as soon as possible. Returns when they have been changed.
-    pub async fn switch(&self, changes: Changes, enable_senders: bool) -> Result<(), RouteError> {
-        self.check(&changes, enable_senders)?;
+    /// Makes the changes as soon as possible and returns when that is done, or at the time of the
+    /// plan.
+    pub async fn start(&self, plan: Plan) -> Result<(), RouteError> {
+        self.check(&plan)?;
         let id = Uuid::new_v4();
-        let mut cancellation = self.cancellation(id);
-        self.show(id, None, &changes, SwitchPhase::Preparing);
-        let result = match self.prepare(&changes, enable_senders).await {
-            Ok(it) => {
-                self.execute(id, None, &changes, it, &mut cancellation)
-                    .await
+        if let Some(at) = plan.at {
+            if at <= millis(SystemTime::now()) {
+                return Err(RouteError::Invalid("The time is in the past.".to_owned()));
             }
-            Err(e) => Err(e),
-        };
+            self.store
+                .save_switch(id, &plan)
+                .await
+                .map_err(RouteError::Storage)?;
+            self.wait(id, plan);
+            return Ok(());
+        }
+        let mut cancellation = self.cancellation(id);
+        let result = self.run(id, &plan, &mut cancellation).await;
         self.finished(id);
         self.hide(id);
         result
     }
 
-    /// Changes all of the connections at the time of the plan.
-    pub async fn schedule(&self, plan: Plan) -> Result<(), RouteError> {
-        self.check(&plan.changes, plan.enable_senders)?;
-        if plan.at <= millis(SystemTime::now()) {
-            return Err(RouteError::Invalid("The time is in the past.".to_owned()));
-        }
-        let id = Uuid::new_v4();
-        self.store
-            .save_switch(id, &plan)
-            .await
-            .map_err(RouteError::Switch)?;
-        self.wait(id, plan);
-        Ok(())
-    }
-
     fn wait(&self, id: Uuid, plan: Plan) {
-        self.show(id, Some(plan.at), &plan.changes, SwitchPhase::Waiting);
+        self.show(id, &plan, SwitchPhase::Waiting);
         let mut cancellation = self.cancellation(id);
         let switcher = self.clone();
         tokio::spawn(async move {
-            let at = UNIX_EPOCH + Duration::from_millis(plan.at);
-            let is_cancelled = select! {
-                _ = sleep_until(at - LEAD) => false,
-                _ = cancelled(&mut cancellation) => true,
+            let lead = if plan.is_simultaneous() {
+                LEAD
+            } else {
+                Duration::ZERO
+            };
+            let start = plan.time().unwrap_or(UNIX_EPOCH) - lead;
+            let result = select! {
+                _ = sleep_until(start) => switcher.run(id, &plan, &mut cancellation).await,
+                _ = cancelled(&mut cancellation) => {
+                    switcher.store.remove_switch(id).await;
+                    Ok(())
+                }
                 // resumed after the restart
                 _ = switcher.subsys.shutdown_requested() => return,
             };
-            let changes = &plan.changes;
-            let prepared = if is_cancelled {
-                None
-            } else {
-                switcher.show(id, Some(plan.at), changes, SwitchPhase::Preparing);
-                Some(switcher.prepare(changes, plan.enable_senders).await)
-            };
-            // from now on, there can't be another attempt after a restart
-            switcher.store.remove_switch(id).await;
-            let result = match prepared {
-                None => Ok(()),
-                Some(Err(e)) => Err(e),
-                Some(Ok(it)) => {
-                    switcher
-                        .execute(id, Some(at), changes, it, &mut cancellation)
-                        .await
-                }
-            };
             switcher.finished(id);
-            match result {
-                Ok(()) => switcher.hide(id),
-                Err(e) => {
-                    warn!("Could not switch connections: {e}");
-                    let phase = SwitchPhase::Failed(e.to_string());
-                    switcher.show(id, Some(plan.at), &plan.changes, phase);
-                }
-            }
+            let phase = match result {
+                Ok(()) => return switcher.hide(id),
+                Err(RouteError::Incomplete(e)) => SwitchPhase::Incomplete(e),
+                Err(e) => SwitchPhase::Failed(e.to_string()),
+            };
+            warn!("Could not make the scheduled changes: {phase:?}");
+            switcher.show(id, &plan, phase);
         });
+    }
+
+    async fn run(
+        &self,
+        id: Uuid,
+        plan: &Plan,
+        cancellation: &mut watch::Receiver<bool>,
+    ) -> Result<(), RouteError> {
+        self.show(id, plan, SwitchPhase::Preparing);
+        let enable = plan.enable_senders.then_some(true);
+        let preparation = if plan.is_simultaneous() {
+            Some(self.prepare(&plan.changes, enable).await)
+        } else {
+            None
+        };
+        if plan.at.is_some() {
+            // from now on, there can't be another attempt after a restart
+            self.store.remove_switch(id).await;
+        }
+        let mut errors = Vec::new();
+        if let Some(preparation) = preparation {
+            if !self.execute(id, plan, preparation?, cancellation).await? {
+                return Ok(());
+            }
+        } else {
+            for (i, (receiver, sender)) in plan.changes.iter().enumerate() {
+                if *cancellation.borrow() {
+                    return too_late(i > 0);
+                }
+                let result = match sender {
+                    Some(sender) => self.router.connect(*sender, *receiver, enable).await,
+                    None => self.router.disconnect(*receiver).await,
+                };
+                errors.extend(result.err().map(|e| self.describe(*receiver, &e)));
+            }
+        }
+        if !plan.mappings.is_empty() {
+            let has_switched = !plan.changes.is_empty();
+            if *cancellation.borrow() {
+                return too_late(has_switched);
+            }
+            let mappings = plan.mappings.iter();
+            let results = join_all(mappings.map(async |(device, entries)| {
+                let result = self.change_mapping(*device, entries, has_switched).await;
+                result.err().map(|e| {
+                    let model = self.model.read();
+                    let label = model.devices.get(device).map(|it| &it.data.core.label);
+                    let name = label.cloned().unwrap_or_else(|| device.to_string());
+                    format!("Channel mapping of {name}: {e}")
+                })
+            }));
+            errors.extend(results.await.into_iter().flatten());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(RouteError::Incomplete(errors.join(" ")))
+        }
+    }
+
+    async fn change_mapping(
+        &self,
+        device: Uuid,
+        entries: &MapEntries,
+        has_switched: bool,
+    ) -> Result<(), RouteError> {
+        let mut attempts = 1;
+        loop {
+            let result = self.mapper.change(device, entries.clone()).await;
+            let is_premature = matches!(result, Err(RouteError::Constraint(_))) && has_switched;
+            if !is_premature || attempts == MAPPING_ATTEMPTS {
+                return result;
+            }
+            attempts += 1;
+            sleep(MAPPING_INTERVAL).await;
+        }
     }
 
     /// Cancels a change, or forgets one that failed.
@@ -298,7 +399,7 @@ impl Switcher {
         };
         match phase {
             None => return Err(RouteError::NotFound("scheduled change")),
-            Some(SwitchPhase::Failed(_)) => {
+            Some(SwitchPhase::Failed(_) | SwitchPhase::Incomplete(_)) => {
                 self.hide(id);
                 return Ok(());
             }
@@ -314,6 +415,9 @@ impl Switcher {
                 match self.model.read().switches.get(&id).map(|s| &s.phase) {
                     None => return Ok(()),
                     Some(SwitchPhase::Failed(e)) => return Err(RouteError::Switch(e.clone())),
+                    Some(SwitchPhase::Incomplete(e)) => {
+                        return Err(RouteError::Incomplete(e.clone()));
+                    }
                     Some(_) => {}
                 }
                 changes.changed().await.ok();
@@ -332,14 +436,13 @@ impl Switcher {
     async fn prepare(
         &self,
         changes: &Changes,
-        enable_senders: bool,
+        enable: Option<bool>,
     ) -> Result<Preparation, RouteError> {
         // always in the same order, so that two of them can't wait for each other
         let mut guards = Vec::new();
         for receiver in changes.keys() {
             guards.push(self.router.lock(*receiver).await);
         }
-        let enable = enable_senders.then_some(true);
         let prepared = join_all(changes.iter().map(async |(&receiver, &sender)| {
             let result = self.router.prepare(sender, receiver, enable).await;
             let result = result.map(|(device, patch)| Prepared {
@@ -359,22 +462,22 @@ impl Switcher {
         })
     }
 
-    /// Makes the devices switch at the given time, or as soon as possible if that is later.
+    /// Makes the devices switch at the given time, or as soon as possible if that is later. Returns
+    /// whether they did, otherwise it was cancelled.
     async fn execute(
         &self,
         id: Uuid,
-        at: Option<SystemTime>,
-        changes: &Changes,
+        plan: &Plan,
         preparation: Preparation,
         cancellation: &mut watch::Receiver<bool>,
-    ) -> Result<(), RouteError> {
+    ) -> Result<bool, RouteError> {
         if *cancellation.borrow() {
-            return Ok(());
+            return Ok(false);
         }
         let receivers = &preparation.receivers;
         let margin = MARGIN + MARGIN_PER_RECEIVER * receivers.len() as u32;
         let earliest = SystemTime::now() + margin;
-        let time = at.map_or(earliest, |at| at.max(earliest));
+        let time = plan.time().map_or(earliest, |at| at.max(earliest));
         let requested =
             tai(time).ok_or_else(|| RouteError::Invalid("The time is not possible.".to_owned()))?;
         info!(
@@ -415,16 +518,22 @@ impl Switcher {
             let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
             return Err(RouteError::Switch(errors.join(" ")));
         }
-        self.show(id, Some(millis(time)), changes, SwitchPhase::Scheduled);
+        let scheduled = Plan {
+            at: Some(millis(time)),
+            ..plan.clone()
+        };
+        self.show(id, &scheduled, SwitchPhase::Scheduled);
         select! {
             _ = sleep_until(time) => {}
-            _ = cancelled(cancellation) => return self.withdraw(receivers.iter(), time).await,
+            _ = cancelled(cancellation) => {
+                return self.withdraw(receivers.iter(), time).await.map(|()| false);
+            }
         }
         for it in receivers {
             self.router
                 .switched(it.receiver, it.sender, it.device.clone());
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The results, or all errors in one.

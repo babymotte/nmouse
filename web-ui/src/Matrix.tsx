@@ -13,6 +13,10 @@ import {
 } from "solid-js";
 
 const CELL = 28;
+/** How long to touch a crosspoint for what Shift and a click do otherwise. */
+const LONG_PRESS_MS = 500;
+/** How far a finger may move meanwhile. */
+const LONG_PRESS_TOLERANCE = 10;
 /** Rendered beyond the visible area. */
 const OVERSCAN = 4;
 
@@ -69,7 +73,8 @@ type Props = {
   label: (at: Position) => string;
   /** The column that a row is connected to. */
   connectedTo: (row: string) => string | null | undefined;
-  onClick: (at: Position, event: MouseEvent) => void;
+  /** `extended` with Shift, or if a touch screen was pressed long. */
+  onClick: (at: Position, extended: boolean) => void;
   onHover: (at: Position | null) => void;
 };
 
@@ -122,6 +127,56 @@ export default function Matrix(props: Props) {
     setHoverSignal(at);
     props.onHover(at);
   };
+
+  /** The touch that may become a long press. */
+  let touch: { x: number; y: number; timer: number } | null = null;
+  /** Whether the current touch was one, so that nothing else must come of it. */
+  let wasLong = false;
+  const endTouch = () => {
+    clearTimeout(touch?.timer);
+    touch = null;
+  };
+  onCleanup(endTouch);
+  const press = (at: Position) => ({
+    onPointerDown: (e: PointerEvent) => {
+      endTouch();
+      wasLong = false;
+      if (e.pointerType !== "touch" || !e.isPrimary) {
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        touch = null;
+        wasLong = true;
+        setHover(at);
+        props.onClick(at, true);
+      }, LONG_PRESS_MS);
+      touch = { x: e.clientX, y: e.clientY, timer };
+    },
+    onPointerMove: (e: PointerEvent) => {
+      if (
+        touch &&
+        Math.hypot(e.clientX - touch.x, e.clientY - touch.y) >
+          LONG_PRESS_TOLERANCE
+      ) {
+        endTouch();
+      }
+    },
+    onPointerUp: endTouch,
+    // e.g. because of scrolling
+    onPointerCancel: endTouch,
+    onContextMenu: (e: MouseEvent) => {
+      if (touch || wasLong) {
+        e.preventDefault();
+      }
+    },
+    onClick: (e: MouseEvent) => {
+      // a keyboard has clicks without touches
+      if (wasLong && e.detail > 0) {
+        return;
+      }
+      props.onClick(at, e.shiftKey);
+    },
+  });
 
   /** The number of connections between two lines of which at least one is a heading. */
   const connections = ({ row, column }: Position) => {
@@ -260,7 +315,7 @@ export default function Matrix(props: Props) {
                     aria-pressed={cell()?.class.startsWith("connected")}
                     onMouseEnter={enter}
                     onFocus={enter}
-                    onClick={(e) => props.onClick(at, e)}
+                    {...press(at)}
                   >
                     {cell()?.symbol}
                   </button>

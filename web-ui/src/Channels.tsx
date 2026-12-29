@@ -235,8 +235,8 @@ function Mapping(props: {
       : "";
   };
 
-  const onClick = (at: Position, event: MouseEvent) => {
-    const result = plan(at, event.shiftKey);
+  const onClick = (at: Position, extended: boolean) => {
+    const result = plan(at, extended);
     if (!result || !("changes" in result) || result.changes.length === 0) {
       return;
     }
@@ -330,6 +330,8 @@ function ChannelHeading(props: { it: Channel<Port> | undefined }) {
 
 type Info = () => { text: string; hint: string } | null;
 
+const isTouch = window.matchMedia("(pointer: coarse)").matches;
+
 export default function Channels(props: { direction: Direction }) {
   const view = views[props.direction];
   const filterName =
@@ -396,8 +398,9 @@ export default function Channels(props: { direction: Direction }) {
             when={info()()}
             fallback={
               <span class="faint">
-                Click a crosspoint to map or unmap it, Shift-click to include
-                the channels after it.
+                {isTouch
+                  ? "Tap a crosspoint to map or unmap it, hold it to include the channels after it."
+                  : "Click a crosspoint to map or unmap it, Shift-click to include the channels after it."}
               </span>
             }
           >

@@ -7,6 +7,11 @@ on:
     branches: ["main"]
   # by the release workflow
   workflow_call:
+    inputs:
+      skip-image:
+        description: Whether the image is built elsewhere
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,10 +54,13 @@ jobs:
       - run: npm run build
       - run: npm test
 
+  # also fills the cache that the release workflow uses
   image:
-    runs-on: ubuntu-24.04
+    if: ${{ !inputs.skip-image }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -t nmouse .
-      - name: Check that the container starts and serves the web UI
-        run: .github/check-image.sh nmouse
+      - uses: ./.github/actions/build-image

@@ -31,6 +31,9 @@ jobs:
   checks:
     needs: version
     uses: ./.github/workflows/checks.yml
+    with:
+      # built and checked below
+      skip-image: true
 
   # Each platform is built on its own hardware because compiling with emulation takes very long. The
   # images don't have tags until all of them are there.
@@ -52,20 +55,14 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
-      - uses: docker/setup-buildx-action@v4
       - uses: docker/metadata-action@v6
         id: meta
         with:
           images: ${{ env.IMAGE }}
-      - name: Build
-        uses: docker/build-push-action@v7
+      - uses: ./.github/actions/build-image
         with:
-          context: .
-          load: true
-          tags: nmouse
           labels: ${{ steps.meta.outputs.labels }}
-      - name: Check that the container starts and serves the web UI
-        run: .github/check-image.sh nmouse
+      # takes no time, everything has just been built
       - name: Push
         id: push
         if: env.PUBLISH == 'true'

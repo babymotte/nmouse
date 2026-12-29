@@ -28,9 +28,10 @@ nmouse needs an NMOS registry (IS-04 Query API). Senders and receivers are contr
 With Docker:
 
 ```sh
-docker build -t nmouse .
-docker run --network host -v nmouse-data:/data nmouse
+docker run --network host -v nmouse-data:/data babymotte/nmouse
 ```
+
+The image is available for amd64 and arm64. `docker build -t nmouse .` builds it from source.
 
 Host networking lets nmouse find the registry via mDNS. It isn't needed if the registry is found via
 unicast DNS-SD or configured.

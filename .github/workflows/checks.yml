@@ -5,6 +5,8 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  # by the release workflow
+  workflow_call:
 
 permissions:
   contents: read
@@ -52,13 +54,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t nmouse .
-      # finds what is missing in the image, which building it doesn't
       - name: Check that the container starts and serves the web UI
-        run: |
-          docker run -d --name nmouse -p 127.0.0.1:8080:8080 nmouse
-          get() { curl -fsS --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors "http://127.0.0.1:8080$1"; }
-          get / | grep 'id="root"'
-          get /api/v1/session | grep -q '"token"'
-      - name: Show the log
-        if: always()
-        run: docker logs nmouse
+        run: .github/check-image.sh nmouse

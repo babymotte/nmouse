@@ -1,0 +1,19 @@
+services:
+  nmouse:
+    image: babymotte/nmouse
+    restart: unless-stopped
+    # Lets nmouse find the registry via mDNS. If that isn't needed, this can be replaced by
+    # ports: ["8080:8080"]
+    network_mode: host
+    volumes:
+      - data:/data
+    # All of them are optional, see README.md.
+    # environment:
+    #   NMOUSE_PORT: 8080
+    #   NMOUSE_REGISTRY_URL: http://registry:80
+    #   NMOUSE_DNS_SD_DOMAIN: example.com
+
+volumes:
+  data:
+    # the same as in the `docker run` command in README.md
+    name: nmouse-data

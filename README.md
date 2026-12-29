@@ -34,6 +34,12 @@ With Docker:
 docker run --network host -v nmouse-data:/data babymotte/nmouse
 ```
 
+Or with Docker Compose, using [compose.yaml](compose.yaml):
+
+```sh
+docker compose up -d
+```
+
 The image is available for amd64 and arm64. `docker build -t nmouse .` builds it from source.
 
 Host networking lets nmouse find the registry via mDNS. It isn't needed if the registry is found via

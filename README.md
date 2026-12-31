@@ -92,6 +92,8 @@ registry can be changed in the preferences of the web UI.
 
 - `cargo run --example demo` starts nmouse with simulated devices.
 - `NMOUSE_BACKEND=127.0.0.1:8080 npm run dev` in `web-ui` serves the web UI with hot reloading.
+- Debug builds let everyone who can reach nmouse read and write worterbuch, without a token. In
+  release builds it is read-only.
 - `./check.sh` runs all checks.
 - The types in `web-ui/src/types` are generated from the Rust ones by `cargo test`.
 

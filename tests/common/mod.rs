@@ -866,13 +866,27 @@ impl Nmouse {
         Self::start_in(registry, DataDir::new()).await
     }
 
+    /// With worterbuch being read-only for others, as in release builds.
+    pub async fn start_protected(registry: &FakeRegistry) -> Self {
+        Self::start_with(registry, DataDir::new(), true).await
+    }
+
     pub async fn start_in(registry: &FakeRegistry, data_dir: Arc<DataDir>) -> Self {
+        Self::start_with(registry, data_dir, !cfg!(debug_assertions)).await
+    }
+
+    async fn start_with(
+        registry: &FakeRegistry,
+        data_dir: Arc<DataDir>,
+        access_control: bool,
+    ) -> Self {
         let config = Config {
             bind_address: "127.0.0.1".parse().unwrap(),
             port: 0,
             data_dir: data_dir.0.clone(),
             registry_url: Some(registry.url()),
             dns_sd_domain: None,
+            access_control,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (started_tx, started) = tokio::sync::oneshot::channel();
@@ -899,7 +913,7 @@ impl Nmouse {
             stop,
             task,
         };
-        let mut socket = nmouse.socket(Some(&nmouse.token().await)).await;
+        let mut socket = nmouse.socket(nmouse.token().await.as_deref()).await;
         let subscribe = json!({ "pSubscribe": {
             "transactionId": 1, "requestPattern": "nmouse/#", "unique": false
         } });
@@ -943,7 +957,7 @@ impl Nmouse {
         format!("http://{}/api/v1/{path}", self.address)
     }
 
-    pub async fn token(&self) -> String {
+    pub async fn token(&self) -> Option<String> {
         let session: Value = self
             .http
             .get(self.url("session"))
@@ -953,7 +967,7 @@ impl Nmouse {
             .json()
             .await
             .unwrap();
-        session["token"].as_str().unwrap().to_owned()
+        session["token"].as_str().map(str::to_owned)
     }
 
     /// Connects to worterbuch.

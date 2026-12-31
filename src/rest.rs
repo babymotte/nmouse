@@ -36,7 +36,8 @@ pub struct Api {
     pub presets: Presets,
     pub monitors: Monitors,
     pub settings: SettingsStore,
-    pub tokens: Tokens,
+    /// None if worterbuch can be accessed without one.
+    pub tokens: Option<Tokens>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -92,8 +93,8 @@ type Result<T> = std::result::Result<T, ApiError>;
 #[derive(Debug, Serialize, TS)]
 #[ts(export, export_to = "../web-ui/src/types/")]
 pub struct Session {
-    /// Permits reading nmouse's state from worterbuch.
-    token: String,
+    /// Permits reading nmouse's state from worterbuch. None if that doesn't need a token.
+    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -238,7 +239,9 @@ pub fn routes(api: Api) -> HttpRouter {
 async fn session(State(api): State<Api>) -> Result<Response> {
     let token = api
         .tokens
-        .read_only()
+        .as_ref()
+        .map(Tokens::read_only)
+        .transpose()
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],

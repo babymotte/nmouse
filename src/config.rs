@@ -21,4 +21,8 @@ pub struct Config {
     /// The domain to browse for registries via unicast DNS-SD instead of the DNS search domains.
     #[arg(long, env = "NMOUSE_DNS_SD_DOMAIN")]
     pub dns_sd_domain: Option<String>,
+    /// Whether worterbuch is read-only for everyone but nmouse. Not an option, so that release
+    /// builds are always protected. Debug builds aren't, for accessing worterbuch directly.
+    #[arg(skip = !cfg!(debug_assertions))]
+    pub access_control: bool,
 }

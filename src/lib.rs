@@ -42,7 +42,7 @@ use tokio::{
     sync::{Notify, watch},
 };
 use tosub::Subsystem;
-use tracing::info;
+use tracing::{info, warn};
 use worterbuch::{PersistenceMode, server::axum::build_worterbuch_router};
 
 /// Starts nmouse and returns the address it is listening on.
@@ -61,7 +61,12 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
         .into_diagnostic()
         .wrap_err("Could not set up HTTP")?;
 
-    let tokens = Tokens::default();
+    let tokens = config.access_control.then(Tokens::default);
+    if tokens.is_none() {
+        warn!(
+            "Everyone who can reach nmouse can write to worterbuch because this is a debug build."
+        );
+    }
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .into_diagnostic()
@@ -75,7 +80,7 @@ pub async fn start(subsys: &Subsystem, config: Config) -> Result<SocketAddr> {
     wb_config.unix_endpoint = None;
     wb_config.quic_endpoint = None;
     wb_config.web_root_path = None;
-    wb_config.auth_token_key = Some(tokens.secret().to_owned());
+    wb_config.auth_token_key = tokens.as_ref().map(|t| t.secret().to_owned());
     let worterbuch = worterbuch::spawn_worterbuch(subsys, wb_config, None)
         .await
         .into_diagnostic()?;

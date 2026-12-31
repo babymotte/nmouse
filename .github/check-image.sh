@@ -11,4 +11,4 @@ get() {
     curl -fsS --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors "http://$address$1"
 }
 get / | grep 'id="root"'
-get /api/v1/session | grep -q '"token"'
+get /api/v1/session | grep -q '"token":"'

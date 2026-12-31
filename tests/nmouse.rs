@@ -497,8 +497,8 @@ async fn connections_are_only_restored_if_enabled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn browsers_can_not_write() {
     let (registry, _task) = FakeRegistry::start().await;
-    let nmouse = Nmouse::start(&registry).await;
-    let token = nmouse.token().await;
+    let nmouse = Nmouse::start_protected(&registry).await;
+    let token = nmouse.token().await.expect("a token");
     nmouse.wait_for("config/settings", |s| s.is_some()).await;
 
     let set = |key: &str| json!({ "set": { "transactionId": 1, "key": key, "value": "hacked" } });
@@ -546,6 +546,23 @@ async fn browsers_can_not_write() {
     }
     sleep(Duration::from_millis(200)).await;
     assert_eq!(nmouse.get("config/settings").unwrap()["idleSender"], "ask");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn debug_builds_have_no_access_control() {
+    let (registry, _task) = FakeRegistry::start().await;
+    let nmouse = Nmouse::start(&registry).await;
+    assert_eq!(nmouse.token().await, None);
+
+    let mut socket = nmouse.socket(None).await;
+    let set = json!({ "set": { "transactionId": 1, "key": "nmouse/ws", "value": 1 } });
+    socket.send(tungstenite_text(&set)).await.unwrap();
+    let request = nmouse.http.post(nmouse.url("set/nmouse/rest"));
+    let response = request.json(&json!(2)).send().await.unwrap();
+    assert!(response.status().is_success(), "{response:?}");
+    nmouse.wait_for("ws", |v| v == Some(&json!(1))).await;
+    nmouse.wait_for("rest", |v| v == Some(&json!(2))).await;
 }
 
 /// The published output with this ID.

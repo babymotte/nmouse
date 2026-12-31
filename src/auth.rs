@@ -1,7 +1,8 @@
 //! Makes worterbuch read-only for everyone but nmouse itself.
 //!
 //! By default everyone who can reach worterbuch can write to it. With a secret set, access via
-//! network requires a token signed with it, and nmouse only hands out tokens for reading.
+//! network requires a token signed with it, and nmouse only hands out tokens for reading. Debug
+//! builds leave it open, see [`Config::access_control`](crate::config::Config::access_control).
 
 use crate::keys;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, get_current_timestamp};

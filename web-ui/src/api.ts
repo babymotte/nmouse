@@ -43,9 +43,10 @@ async function request(method: string, path: string, body?: unknown) {
   return response;
 }
 
-export async function fetchToken(): Promise<string> {
+/** There is none if worterbuch can be accessed without, as in debug builds. */
+export async function fetchToken(): Promise<string | undefined> {
   const response = await request("GET", "session");
-  return ((await response.json()) as Session).token;
+  return ((await response.json()) as Session).token ?? undefined;
 }
 
 export const connectReceiver = (connection: ConnectionRequest) =>

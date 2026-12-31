@@ -2,6 +2,6 @@
 
 export type Session = { 
 /**
- * Permits reading nmouse's state from worterbuch.
+ * Permits reading nmouse's state from worterbuch. None if that doesn't need a token.
  */
-token: string, };
+token: string | null, };
